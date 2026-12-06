@@ -12,6 +12,11 @@
 const BASE = process.env.BASE || 'http://127.0.0.1:8899';
 const COOKIE_JAR = process.env.COOKIE_JAR || '';
 
+if (!process.env.PW) {
+  console.error('缺少管理员密码。用法：$env:PW=\'你的管理员密码\'; node scripts/verify-connect.mjs');
+  process.exit(1);
+}
+
 let cookie = '';
 async function call(path, { method = 'GET', body } = {}) {
   const res = await fetch(BASE + path, {
@@ -34,7 +39,7 @@ async function call(path, { method = 'GET', body } = {}) {
 const line = (t) => console.log(`\n===== ${t} =====`);
 
 line('登录');
-console.log(await call('/api/auth/login', { method: 'POST', body: { password: process.env.PW || 'test123456' } }));
+console.log(await call('/api/auth/login', { method: 'POST', body: { password: process.env.PW } }));
 
 if (COOKIE_JAR) {
   line('导入整串浏览器 cookie');
