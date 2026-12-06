@@ -1,0 +1,55 @@
+# 单副本部署。注意：号池的「每号 1 并发」状态在进程内存里（busy 集合 + 等待队列），
+# 起 2 个副本会让同一个上游账号被两边同时打到 2 并发 → 上游 429 concurrent，
+# 而且两边都不知道对方在跑。要扩容量只能加账号，不能加副本。
+services:
+  freepi2api:
+    build: .
+    image: freepi2api:0.1.0
+    container_name: freepi2api
+    restart: unless-stopped
+    init: true
+
+    ports:
+      - "${FP2A_PORT:-8899}:8899"
+
+    environment:
+      PORT: "8899"
+      HOST: 0.0.0.0
+      DATA_DIR: /data
+      TZ: Asia/Shanghai
+      # 首次启动的初始管理员密码；留空则随机生成并打印到容器日志
+      ADMIN_PASSWORD: "${ADMIN_PASSWORD:-}"
+      # 可选：覆盖上游地址 / 默认模型
+      FREEPI_BASE_URL: "${FREEPI_BASE_URL:-}"
+      DEFAULT_MODEL: "${DEFAULT_MODEL:-}"
+
+    volumes:
+      # store.json 落在这里：账号、Key、统计都在这一个文件里，别用匿名卷
+      - freepi2api-data:/data
+
+    healthcheck:
+      test:
+        - CMD
+        - node
+        - -e
+        - "fetch('http://127.0.0.1:8899/healthz').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+
+    # 收到 SIGTERM 后 server.js 会先 flush store.json 再退出，给够时间
+    stop_grace_period: 20s
+
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+    deploy:
+      replicas: 1
+
+volumes:
+  freepi2api-data:
+    driver: local

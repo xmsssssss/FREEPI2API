@@ -1,0 +1,26 @@
+[Unit]
+Description=freepi2api (freepi.ai → OpenAI 兼容网关)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=freepi
+WorkingDirectory=/opt/freepi2api
+Environment=PORT=8899
+Environment=HOST=127.0.0.1
+Environment=DATA_DIR=/var/lib/freepi2api
+# 首次启动可临时打开下面一行指定密码，登录后改掉并注释
+# Environment=ADMIN_PASSWORD=changeme
+ExecStart=/usr/bin/node /opt/freepi2api/src/server.js
+Restart=always
+RestartSec=3
+# 数据文件里有 JWT，收紧权限
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ReadWritePaths=/var/lib/freepi2api
+
+[Install]
+WantedBy=multi-user.target

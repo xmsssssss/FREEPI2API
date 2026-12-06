@@ -1,0 +1,435 @@
+// 端到端测试：用一个假上游（模拟 api.freepi.ai 协议）跑通代理的全部关键路径。
+// 不碰真实账号、不花额度：node --test test/
+import test, { before, after } from 'node:test';
+import assert from 'node:assert/strict';
+import http from 'node:http';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { spawn } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+import { Freepi, looksFake200 } from '../src/freepi.js';
+
+const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+// ── 假上游状态 ────────────────────────────────────────────
+const up = { inflight: new Map(), maxInflight: new Map(), ads: 0, chats: 0, paths: [] };
+
+function track(token) {
+  const n = (up.inflight.get(token) || 0) + 1;
+  up.inflight.set(token, n);
+  up.maxInflight.set(token, Math.max(up.maxInflight.get(token) || 0, n));
+}
+function untrack(token) {
+  up.inflight.set(token, Math.max(0, (up.inflight.get(token) || 1) - 1));
+}
+
+function json(res, status, obj) {
+  const b = Buffer.from(JSON.stringify(obj));
+  res.writeHead(status, { 'content-type': 'application/json', 'content-length': b.length });
+  res.end(b);
+}
+
+const readAll = (req) =>
+  new Promise((resolve) => {
+    let s = '';
+    req.on('data', (c) => (s += c));
+    req.on('end', () => resolve(s || '{}'));
+  });
+
+const CATALOG = {
+  min: '0.6.28',
+  latest: '0.6.29',
+  default_model: 'particle',
+  models: [
+    { id: 'particle', name: 'Particle-1', free: true, access: 'free_unlimited' },
+    { id: 'deepseek-v4.1-flash', name: 'DeepSeek V4.1 Flash', free: true, access: 'free_unlimited' },
+    { id: 'solar-pro-4', name: 'Solar Pro 4', free: false, access: 'premium_only', usage_x: '1.2' },
+  ],
+};
+
+const fakeUpstream = http.createServer(async (req, res) => {
+  const url = new URL(req.url, 'http://x');
+  const token = (req.headers.authorization || '').replace(/^Bearer\s+/i, '');
+  up.paths.push(url.pathname);
+
+  if (url.pathname === '/client-version') return json(res, 200, CATALOG);
+  if (url.pathname === '/ads/next') {
+    if (!token || token.startsWith('bad')) return json(res, 401, { code: 'unauthorized', message: 'missing bearer token' });
+    return json(res, 200, { ad_id: 'ad_1', click_token: 'ct_1', imp_url: '' });
+  }
+  if (!token || token.startsWith('bad')) {
+    return json(res, 401, { code: 'unauthorized', message: 'missing bearer token' });
+  }
+  if (url.pathname === '/me') return json(res, 200, { remaining_credits_today: 12000, allowance: 15000, tier: 'free' });
+  if (url.pathname === '/ads/impression') {
+    up.ads += 1;
+    return json(res, 200, { ok: true });
+  }
+  if (url.pathname === '/session/reset') return json(res, 200, { ok: true });
+
+  if (url.pathname === '/v1/chat/completions') {
+    const body = JSON.parse(await readAll(req));
+    up.chats += 1;
+    // 模拟上游的付费墙：403 + model_requires_credits，换号也没用
+    if (body.model === 'solar-pro-4') {
+      return json(res, 403, {
+        code: 'model_requires_credits',
+        message: 'This model needs premium credits.',
+        error: { code: 'model_requires_credits', message: 'This model needs premium credits.' },
+      });
+    }
+    track(token);
+    await sleep(250); // 制造并发窗口
+    try {
+      if (body.stream) {
+        res.writeHead(200, { 'content-type': 'text/event-stream' });
+        for (const piece of ['你', '好']) {
+          res.write(`data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: piece }, finish_reason: null }] })}\n\n`);
+        }
+        res.write(`data: ${JSON.stringify({ choices: [{ index: 0, delta: {}, finish_reason: 'stop' }] })}\n\n`);
+        res.write(`data: ${JSON.stringify({ choices: [], usage: { prompt_tokens: 5, completion_tokens: 2, total_tokens: 7 } })}\n\n`);
+        res.write('data: [DONE]\n\n');
+        res.end();
+      } else {
+        json(res, 200, {
+          id: 'chatcmpl-fake',
+          object: 'chat.completion',
+          created: Math.floor(Date.now() / 1000),
+          model: body.model,
+          choices: [{ index: 0, message: { role: 'assistant', content: 'pong' }, finish_reason: 'stop' }],
+          usage: { prompt_tokens: 7, completion_tokens: 2, total_tokens: 9 },
+        });
+      }
+    } finally {
+      untrack(token);
+    }
+    return;
+  }
+  json(res, 404, { error: 'not found' });
+});
+
+// ── 被测服务 ──────────────────────────────────────────────
+let child;
+let base = '';
+let dataDir = '';
+
+async function waitForServer(proc) {
+  return new Promise((resolve, reject) => {
+    let buf = '';
+    const to = setTimeout(() => reject(new Error('服务 15s 未就绪: ' + buf.slice(-500))), 15000);
+    proc.stdout.on('data', (c) => {
+      buf += c.toString();
+      const m = /http:\/\/127\.0\.0\.1:(\d+)\//.exec(buf);
+      if (m) {
+        clearTimeout(to);
+        resolve(Number(m[1]));
+      }
+    });
+    proc.stderr.on('data', (c) => (buf += c.toString()));
+    proc.on('exit', (code) => {
+      clearTimeout(to);
+      reject(new Error(`服务退出 code=${code}\n${buf.slice(-1500)}`));
+    });
+  });
+}
+
+let cookie = '';
+let apiKey = '';
+// 导入时要求 token 长度 > 20，这里造两个足够长的假 JWT 形状串
+const T1 = 'good-token-1-0123456789abcdef0123456789';
+const T2 = 'good-token-2-0123456789abcdef0123456789';
+
+async function call(pathname, { method = 'GET', body, key, raw = false } = {}) {
+  const headers = {};
+  if (body) headers['content-type'] = 'application/json';
+  if (key) headers.authorization = `Bearer ${key}`;
+  if (cookie) headers.cookie = cookie;
+  const res = await fetch(base + pathname, { method, headers, body: body ? JSON.stringify(body) : undefined });
+  const sc = res.headers.get('set-cookie');
+  if (sc) cookie = sc.split(';')[0];
+  if (raw) return res;
+  const text = await res.text();
+  let j = null;
+  try {
+    j = JSON.parse(text);
+  } catch {
+    /* ignore */
+  }
+  return { status: res.status, json: j, text, headers: res.headers };
+}
+
+before(async () => {
+  await new Promise((r) => fakeUpstream.listen(0, '127.0.0.1', r));
+  const upPort = fakeUpstream.address().port;
+  dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'fp2a-test-'));
+  child = spawn(process.execPath, ['src/server.js'], {
+    cwd: root,
+    env: {
+      ...process.env,
+      PORT: '0',
+      HOST: '127.0.0.1',
+      DATA_DIR: dataDir,
+      ADMIN_PASSWORD: 'test123456',
+      FREEPI_BASE_URL: `http://127.0.0.1:${upPort}`,
+      FREEPI2API_QUIET: '1',
+    },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  const port = await waitForServer(child);
+  base = `http://127.0.0.1:${port}`;
+  await call('/api/auth/login', { method: 'POST', body: { password: 'test123456' } });
+  await call('/api/accounts/import', { method: 'POST', body: { payload: [T1, T2] } });
+  const k = await call('/api/keys', { method: 'POST', body: { name: 'test' } });
+  apiKey = k.json.secret;
+});
+
+after(async () => {
+  child?.kill();
+  await new Promise((r) => fakeUpstream.close(r));
+  if (dataDir) fs.rmSync(dataDir, { recursive: true, force: true });
+});
+
+// ── 测试 ──────────────────────────────────────────────────
+test('健康检查', async () => {
+  const r = await call('/healthz');
+  assert.equal(r.status, 200);
+  assert.equal(r.json.ok, true);
+});
+
+test('/v1/models 需要 key，且从 /client-version 合成（默认只放免费档）', async () => {
+  const noKey = await call('/v1/models');
+  assert.equal(noKey.status, 401);
+  const r = await call('/v1/models', { key: apiKey });
+  assert.equal(r.status, 200);
+  assert.equal(r.json.object, 'list');
+  // 目录里有 3 个，但默认策略把 premium_only 的 solar-pro-4 挡掉了
+  assert.equal(r.json.data.length, 2);
+  assert.deepEqual(r.json.data.map((m) => m.id).sort(), ['deepseek-v4.1-flash', 'particle']);
+  assert.equal(r.json.data[0].object, 'model');
+  assert.equal(r.json.data[0].owned_by, 'freepi');
+});
+
+test('非流式 chat：透传内容与 usage', async () => {
+  const r = await call('/v1/chat/completions', {
+    method: 'POST',
+    key: apiKey,
+    body: { model: 'particle', messages: [{ role: 'user', content: 'hi' }] },
+  });
+  assert.equal(r.status, 200);
+  assert.equal(r.json.choices[0].message.content, 'pong');
+  assert.equal(r.json.usage.total_tokens, 9);
+});
+
+test('流式 chat：SSE 逐块透传且能抓到 usage', async () => {
+  const res = await call('/v1/chat/completions', {
+    method: 'POST',
+    key: apiKey,
+    raw: true,
+    body: { model: 'particle', messages: [{ role: 'user', content: 'hi' }], stream: true },
+  });
+  assert.equal(res.status, 200);
+  assert.match(res.headers.get('content-type') || '', /text\/event-stream/);
+  const text = await res.text();
+  assert.match(text, /data: /);
+  assert.match(text, /你/);
+  assert.match(text, /"usage"/);
+  assert.match(text, /\[DONE\]/);
+});
+
+test('统计：按模型/账号/Key 聚合，tokens 不为 0', async () => {
+  const r = await call('/api/stats?days=1');
+  assert.equal(r.status, 200);
+  assert.ok(r.json.totals.requests >= 2, '至少 2 次请求');
+  assert.ok(r.json.totals.promptTokens > 0, 'prompt tokens 应大于 0');
+  assert.ok(r.json.byModel.some((m) => m.model === 'particle'), '应有 particle 的桶');
+  assert.ok(r.json.byAccount.length >= 2, '两次请求应摊到两个账号');
+  assert.ok(r.json.byKey.length >= 1);
+});
+
+test('每号严格 1 并发：4 个并发请求不会把同一账号打到 2 并发', async () => {
+  up.maxInflight.clear();
+  const reqs = Array.from({ length: 4 }, () =>
+    call('/v1/chat/completions', { method: 'POST', key: apiKey, body: { model: 'particle', messages: [{ role: 'user', content: 'ping' }] } }),
+  );
+  const rs = await Promise.all(reqs);
+  assert.ok(rs.every((r) => r.status === 200), '全部应成功：' + rs.map((r) => r.status).join(','));
+  for (const [token, max] of up.maxInflight) assert.equal(max, 1, `${token} 出现了并发 ${max}`);
+});
+
+test('401 的账号会被自动停用，其余账号继续服务', async () => {
+  await call('/api/accounts/import', { method: 'POST', body: { payload: ['bad-token-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx'] } });
+  const r = await call('/v1/chat/completions', {
+    method: 'POST',
+    key: apiKey,
+    body: { model: 'particle', messages: [{ role: 'user', content: 'hi' }] },
+  });
+  assert.equal(r.status, 200, '好账号应兜住');
+  const acc = await call('/api/accounts');
+  const bad = acc.json.accounts.find((a) => a.masked.includes('bad-tok'));
+  assert.ok(bad, '坏账号应在列表里');
+  assert.equal(bad.enabled, false, '坏账号应被停用');
+});
+
+test('号池空 → 503 且快速返回（不干等 25s）', async () => {
+  const acc = await call('/api/accounts');
+  for (const a of acc.json.accounts) await call(`/api/accounts/${a.id}`, { method: 'PATCH', body: { enabled: false } });
+  const t0 = Date.now();
+  const r = await call('/v1/chat/completions', {
+    method: 'POST',
+    key: apiKey,
+    body: { model: 'particle', messages: [{ role: 'user', content: 'hi' }] },
+  });
+  const ms = Date.now() - t0;
+  assert.equal(r.status, 503);
+  assert.equal(r.json.error.code, 'no_account');
+  assert.ok(ms < 2000, `应快速失败，实际 ${ms}ms`);
+});
+
+test('未知模型：默认明确拒绝（上游会静默回落到 particle，放行等于骗自己）', async () => {
+  const acc = await call('/api/accounts');
+  for (const a of acc.json.accounts.filter((x) => x.masked.includes('good'))) await call(`/api/accounts/${a.id}`, { method: 'PATCH', body: { enabled: true } });
+  const r = await call('/v1/chat/completions', {
+    method: 'POST',
+    key: apiKey,
+    body: { model: 'no-such-model', messages: [{ role: 'user', content: 'hi' }] },
+  });
+  assert.equal(r.status, 400);
+  assert.equal(r.json.error.code, 'model_not_found');
+  assert.match(r.json.error.message, /当前可用的有/, '应把可用模型列出来');
+});
+
+test('Key 白名单生效', async () => {
+  const k = await call('/api/keys', { method: 'POST', body: { name: 'limited', allowedModels: ['particle'] } });
+  const good = await call('/v1/chat/completions', { method: 'POST', key: k.json.secret, body: { model: 'particle', messages: [{ role: 'user', content: 'hi' }] } });
+  assert.equal(good.status, 200);
+  const bad = await call('/v1/chat/completions', { method: 'POST', key: k.json.secret, body: { model: 'deepseek-v4.1-flash', messages: [{ role: 'user', content: 'hi' }] } });
+  assert.equal(bad.status, 403);
+  assert.equal(bad.json.error.code, 'model_not_allowed');
+});
+
+test('模型管理：默认只放免费档，付费模型在代理层就挡掉（不打上游）', async () => {
+  const before = up.chats;
+  const r = await call('/v1/chat/completions', {
+    method: 'POST',
+    key: apiKey,
+    body: { model: 'solar-pro-4', messages: [{ role: 'user', content: 'hi' }] },
+  });
+  assert.equal(r.status, 403);
+  assert.equal(r.json.error.code, 'model_disabled');
+  assert.equal(up.chats, before, '被策略挡掉的模型不该打到上游');
+
+  const list = await call('/v1/models', { key: apiKey });
+  const ids = list.json.data.map((m) => m.id);
+  assert.ok(!ids.includes('solar-pro-4'), '付费模型不该出现在 /v1/models');
+  assert.ok(ids.includes('particle'), '免费模型应出现');
+});
+
+test('上游业务拒绝（model_requires_credits）不跨号重试，账号也不被冷却', async () => {
+  await call('/api/models/solar-pro-4', { method: 'PATCH', body: { enabled: true } });
+  const before = up.chats;
+  const r = await call('/v1/chat/completions', {
+    method: 'POST',
+    key: apiKey,
+    body: { model: 'solar-pro-4', messages: [{ role: 'user', content: 'hi' }] },
+  });
+  assert.equal(up.chats - before, 1, '致命错误只该打上游一次');
+  assert.equal(r.status, 402, `期望 402，得到 ${r.status}：${r.text.slice(0, 120)}`);
+  assert.equal(r.json.error.code, 'model_requires_credits');
+
+  const acc = await call('/api/accounts');
+  const good = acc.json.accounts.filter((a) => a.masked.includes('good'));
+  assert.ok(good.length >= 2);
+  assert.ok(good.every((a) => a.enabled), '账号不该被停用');
+  assert.ok(good.every((a) => a.cooldownUntil === 0), '账号不该进冷却');
+});
+
+test('模型管理：覆盖优先于策略，清除覆盖后回到策略', async () => {
+  await call('/api/models/solar-pro-4', { method: 'PATCH', body: { enabled: false } });
+  let r = await call('/v1/chat/completions', {
+    method: 'POST',
+    key: apiKey,
+    body: { model: 'solar-pro-4', messages: [{ role: 'user', content: 'hi' }] },
+  });
+  assert.equal(r.json.error.code, 'model_disabled');
+
+  // 策略切到 all 也不该放行（覆盖 false 优先）
+  await call('/api/models/policy', { method: 'PATCH', body: { policy: 'all' } });
+  r = await call('/v1/chat/completions', {
+    method: 'POST',
+    key: apiKey,
+    body: { model: 'solar-pro-4', messages: [{ role: 'user', content: 'hi' }] },
+  });
+  assert.equal(r.json.error.code, 'model_disabled', '手动关闭应压过 all 策略');
+
+  // 清除覆盖 → 跟随 all
+  await call('/api/models/solar-pro-4', { method: 'PATCH', body: { enabled: null } });
+  const list = await call('/v1/models', { key: apiKey });
+  assert.ok(list.json.data.some((m) => m.id === 'solar-pro-4'), 'all 策略下应包含付费模型');
+
+  // 还原成默认策略
+  const back = await call('/api/models/policy', { method: 'PATCH', body: { policy: 'free_only' } });
+  assert.equal(back.json.policy, 'free_only');
+  const list2 = await call('/v1/models', { key: apiKey });
+  assert.ok(!list2.json.data.some((m) => m.id === 'solar-pro-4'));
+});
+
+test('模型管理：批量接口与非法策略', async () => {
+  const bad = await call('/api/models/policy', { method: 'PATCH', body: { policy: 'whatever' } });
+  assert.equal(bad.status, 400);
+  const bulk = await call('/api/models/bulk', { method: 'POST', body: { action: 'enable', ids: ['particle', 'solar-pro-4'] } });
+  assert.equal(bulk.status, 200);
+  assert.equal(bulk.json.affected, 2);
+  assert.equal(bulk.json.overrides['solar-pro-4'], true);
+  const reset = await call('/api/models/bulk', { method: 'POST', body: { action: 'reset', ids: ['particle', 'solar-pro-4'] } });
+  assert.equal(reset.json.overrides['solar-pro-4'], undefined);
+  const badAction = await call('/api/models/bulk', { method: 'POST', body: { action: 'nuke', ids: ['particle'] } });
+  assert.equal(badAction.status, 400);
+});
+
+test('导出/导入：带 JWT，且重复导入会被去重', async () => {
+  const res = await call('/api/accounts/export?secrets=1');
+  assert.equal(res.status, 200);
+  const payload = JSON.parse(res.text);
+  assert.ok(payload.accounts.length >= 3);
+  assert.ok(payload.accounts.every((a) => typeof a.token === 'string'));
+
+  const again = await call('/api/accounts/import', { method: 'POST', body: { payload } });
+  assert.equal(again.status, 200);
+  assert.equal(again.json.added, 0);
+  assert.ok(again.json.skipped >= 3);
+});
+
+test('设置可改，且冷却时间生效到号池状态', async () => {
+  const r = await call('/api/settings', { method: 'PATCH', body: { cooldown: { hourly_ceiling: 120000 }, maxAttempts: 2 } });
+  assert.equal(r.status, 200);
+  assert.equal(r.json.settings.cooldown.hourly_ceiling, 120000);
+  assert.equal(r.json.settings.maxAttempts, 2);
+});
+
+// ── 纯函数单测 ────────────────────────────────────────────
+test('classify：错误码 → 冷却/停用策略', () => {
+  const store = {
+    settings: {
+      cooldown: { concurrent: 1500, concurrent_session: 2000, hourly_ceiling: 300000, daily_cap: 3600000, ads_required: 2000, server: 8000, timeout: 6000 },
+    },
+    save() {},
+  };
+  const log = { warn() {}, info() {} };
+  const f = new Freepi({ store, log });
+  assert.equal(f.classify({ status: 401, code: 'unauthorized' }).disable, true);
+  assert.equal(f.classify({ status: 429, code: 'concurrent' }).cooldownMs, 1500);
+  assert.equal(f.classify({ status: 409, code: 'concurrent_session' }).cooldownMs, 2000);
+  assert.equal(f.classify({ status: 429, code: 'hourly_ceiling' }).cooldownMs, 300000);
+  assert.equal(f.classify({ status: 429, code: 'hourly_ceiling', retryAfter: 60000 }).cooldownMs, 60000);
+  assert.equal(f.classify({ status: 403, code: 'ads_required' }).warm, true);
+  assert.equal(f.classify({ status: 502, code: 'http_502' }).cooldownMs, 8000);
+});
+
+test('looksFake200：空内容 + 0 token 才算假 200', () => {
+  assert.equal(looksFake200({ choices: [{ message: { content: '' } }], usage: { prompt_tokens: 0, completion_tokens: 0 } }), true);
+  assert.equal(looksFake200({ choices: [{ message: { content: 'ok' } }], usage: { prompt_tokens: 0, completion_tokens: 0 } }), false);
+  assert.equal(looksFake200({ choices: [{ message: { content: '' } }], usage: { prompt_tokens: 5, completion_tokens: 0 } }), false);
+  assert.equal(looksFake200(null), false);
+});

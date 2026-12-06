@@ -1,0 +1,20 @@
+{
+  "name": "freepi2api",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "把 freepi.ai 的免费额度包成标准 OpenAI API，带多账号号池、冷却轮询、管理后台与用量统计",
+  "engines": {
+    "node": ">=20.11"
+  },
+  "scripts": {
+    "start": "node src/server.js",
+    "dev": "node --watch src/server.js",
+    "check": "node --check src/server.js && node --check src/api.js && node --check src/ai.js && node --check src/metrics.js && node --check src/openai.js && node --check src/pool.js && node --check src/freepi.js && node --check src/store.js && node --check src/util.js && node --check src/token.js && node --check src/models.js && node --check public/app.js",
+    "check:ui": "node scripts/check-ui.mjs",
+    "test": "node --test test/proxy.test.mjs test/token.test.mjs test/models.test.mjs test/ai.test.mjs test/concurrency.test.mjs test/store.test.mjs",
+    "smoke": "node scripts/smoke.mjs"
+  },
+  "dependencies": {},
+  "license": "MIT"
+}

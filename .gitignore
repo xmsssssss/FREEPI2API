@@ -1,0 +1,9 @@
+node_modules/
+data/
+logs/
+dist/
+.env
+.dev.vars
+*.log
+.DS_Store
+_materials/
