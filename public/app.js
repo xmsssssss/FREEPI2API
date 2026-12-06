@@ -601,6 +601,13 @@ function viewSettings() {
       <label class="field">广告曝光 TTL (s)<input type="number" id="s-adImpressionTtlSec" min="60" value="${s.adImpressionTtlSec}" /></label>
       <label class="field">会话有效期 (h)<input type="number" id="s-sessionTtlHours" min="1" value="${s.sessionTtlHours}" /></label>
       <label class="field">统计保留天数<input type="number" id="s-statsDays" min="7" value="${s.statsDays}" /></label>
+      <label class="field">会话亲和<span class="hint">同一条对话钉在同一个号上；关掉会被上游判成「对话在换号」</span>
+        <select id="s-conversationAffinity">
+          <option value="1" ${s.conversationAffinity !== false ? 'selected' : ''}>开启（推荐）</option>
+          <option value="0" ${s.conversationAffinity === false ? 'selected' : ''}>关闭</option>
+        </select>
+      </label>
+      <label class="field">亲和有效时长 (min)<span class="hint">一条对话闲置多久后不再占用账号</span><input type="number" id="s-affinityTtlMin" min="1" value="${s.affinityTtlMin || 120}" /></label>
       <label class="field">请求记录条数<input type="number" id="s-requestRetention" min="50" value="${s.requestRetention}" /></label>
       <label class="field">流式补 usage 统计
         <select id="s-captureStreamUsage">

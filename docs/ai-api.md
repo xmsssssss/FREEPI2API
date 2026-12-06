@@ -175,7 +175,7 @@
 
 ## 错误码手册（节选）
 
-完整列表在 `GET /api/ai/playbook`（36 条），每个码都是 `{ level, title, cause, fix[] }`。
+完整列表在 `GET /api/ai/playbook`（39 条），每个码都是 `{ level, title, cause, fix[] }`。
 
 | code | 一句话 |
 |---|---|
@@ -189,8 +189,13 @@
 | `model_requires_credits` | 付费模型，免费号用不了（402） |
 | `model_disabled` / `model_not_allowed` | 被本地模型策略 / Key 白名单挡住 |
 | `invalid_api_key` / `key_disabled` | 客户端拿错 key / key 被停用 |
+| `key_concurrency_exceeded` | 该 key 的 `maxConcurrency` 已占满 |
+| `queue_full` | 排队来不及，立刻 429 + `retry-after`（不是故障） |
+| `conversation_owner_conflict` | 同一条对话被拆到了不同账号（409）。上游用 200 + 一段英文占位表达，usage 全零；代理已撤销亲和并换号，试遍仍不行才回 409 |
 | `server` / `http_502` / `timeout` | 上游 5xx 或超时 |
 | `upstream_unavailable` | 连 freepi 都打不通 |
+
+> `conversation_owner_conflict` 有个特别之处：上游对「对话被别的账号占用」**不给错误码**，而是回 `200` + `usage` 全零 + 那句话放在 `choices[0].message.content` 里。不识别的话，下游看到的是「模型答了一句英文政策」，统计里干干净净一条错都没有。代理的会话亲和（`settings.conversationAffinity`，默认开）就是为了让它不要发生。
 
 ---
 

@@ -60,6 +60,20 @@ export const ERROR_PLAYBOOK = {
     cause: '该 key 的 maxConcurrency 已被占满（默认 0 = 不限制）。',
     fix: ['提高该 key 的 maxConcurrency，或让客户端排队', '多客户端场景给每个客户端单独发 key'],
   },
+  conversation_owner_conflict: {
+    level: 'error',
+    title: '同一条对话被拆到了不同账号（上游拒绝）',
+    cause:
+      'freepi 把一条对话绑在首次服务它的账号上。上游不会给错误码，而是回 200 + '
+      + 'usage 全零 + 一段 "This conversation belongs to another free-pi account" 文本，'
+      + '看起来像模型说了句话。号池如果轮换到别的号继续这条对话就会这样。',
+    fix: [
+      '保持 settings.conversationAffinity = true（默认开启），同一条对话会钉在同一个号上',
+      '偶发且只出现在重启后第一轮：亲和表正在重新学，下一轮会自愈',
+      '持续出现：看 /api/overview 的 affinity.hitRate，偏低说明指纹没算出来（首条 user 消息为空）',
+      '实在卡住就让客户端新建一条对话——上游的绑定是按对话内容算的，换开头即可',
+    ],
+  },
 
   // 账号凭证
   unauthorized: {
@@ -786,6 +800,8 @@ async function healthSnapshot(ctx, { probe = false } = {}) {
       expired: count('expired'),
       waiters: pool.waiters.length,
       queue: pool.queueInfo(),
+      // 会话亲和：命中率低 = 同一条对话在换号，上游会回「属于另一个账号」占位
+      affinity: ctx.affinity?.stats?.() || null,
       pool: st,
     },
     catalog: {
@@ -849,6 +865,31 @@ function diagnose(ctx, health) {
         `队列 ${q.depth} 个在等，${q.capacity} 个账号在轮转，平均占用 ${q.avgLeaseMs}ms，排完预计 ${Math.ceil((q.etaMs || 0) / 1000)}s（上限 ${Math.ceil(waitMs / 1000)}s）。再往上就会开始回 429 queue_full。`,
         ['加账号是最直接的办法', '或让客户端降并发：上游每号只允许 1 个在飞请求'],
         'queue_full',
+      );
+    }
+  }
+
+  // 1b. 会话亲和
+  const aff = health.accounts.affinity;
+  if (store.settings.conversationAffinity === false) {
+    push(
+      'warn',
+      'affinity_off',
+      '会话亲和已关闭',
+      '同一条对话每次请求都可能换账号。上游会把「对话在换号」判成违规，返回 200 + 一段英文占位而不是结果。',
+      ['把 settings.conversationAffinity 改回 true'],
+      'conversation_owner_conflict',
+    );
+  } else if (aff) {
+    add(true, 'affinity', `亲和 ${aff.size} 条，命中率 ${Math.round((aff.hitRate || 0) * 100)}%`);
+    if (aff.conflicts > 0) {
+      push(
+        aff.conflicts > 20 ? 'warn' : 'info',
+        'affinity_conflicts',
+        '出现过「对话属于另一个账号」',
+        `累计 ${aff.conflicts} 次，之后由亲和表自愈。集中在重启后的第一轮属正常（亲和表在重新学）。`,
+        ERROR_PLAYBOOK.conversation_owner_conflict.fix,
+        'conversation_owner_conflict',
       );
     }
   }

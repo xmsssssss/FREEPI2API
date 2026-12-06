@@ -1,4 +1,4 @@
-﻿# freepi2api
+# freepi2api
 
 把 [freepi.ai](https://freepi.ai) 的免费 coding 模型额度，包成**标准 OpenAI API**，带**多账号号池（每号严格 1 并发）、冷却轮询、管理后台、账号导入导出、Token 统计**。
 
@@ -145,6 +145,7 @@ freepi2api/
 │  ├─ pool.js     号池：1 号 1 锁、LRU/轮询/优先级、冷却、排队
 │  ├─ freepi.js   上游客户端：connect/device flow、/me、chat、ads 三步、session reset、错误分类
 │  ├─ token.js    凭证识别：JWT/cookie 分类、过期与 lifespan 判定、粘贴文本拆分
+│  ├─ convo.js    会话亲和：对话指纹、占位识别、TTL/LRU 表、落盘恢复
 │  ├─ store.js    JSON 持久化（原子写、防抖刷盘）、统计聚合、审计
 │  └─ util.js     路由、cookie、scrypt、日志、SSE 辅助
 ├─ public/        管理后台（index.html / app.js / styles.css）
@@ -156,11 +157,15 @@ freepi2api/
 │  ├─ scale-bench.mjs 号池规模压测：200 账号下 pump/pick/派发吞吐（纯内存）
 │  ├─ check-image.mjs 没有 docker 也能验镜像：按 Dockerfile 的 COPY 复刻文件系统真跑一遍
 │  ├─ verify-connect.mjs 连接流程 + cookie 拒绝的现场验收
+│  ├─ probe-conversation.mjs 单次判定：上游到底按什么认「同一条对话」（内容 vs sessionId）
+│  ├─ probe-conv-hop.mjs 一条多轮对话穿过号池，看第几轮会撞「属于另一个账号」
+│  ├─ probe-affinity-spread.mjs 多条不同对话并发进池，验证摊开与亲和命中
 │  └─ check-ui.mjs 前端 action/id 一致性自检
-├─ test/          node:test：假上游+并发断言（proxy）、凭证识别（token）、AI 接口（ai）、号池调度（concurrency）、存储（store）
+├─ test/          node:test：假上游+并发断言（proxy）、凭证识别（token）、AI 接口（ai）、号池调度（concurrency）、存储（store）、会话亲和（convo）
 ├─ Dockerfile / docker-compose.yml 单副本部署（号池是内存态，不能多副本）
 ├─ data/store.json 运行时数据（600 权限，已在 .gitignore）
 ├─ data/requests.jsonl 请求明细（append-only，可随时删，不影响统计）
+├─ data/affinity.json 会话亲和表（可删，删了等于让所有进行中的对话重新认号）
 └─ MATERIALS.md   上游协议逆向笔记（端点/头/错误码/广告流程）
 ```
 
@@ -204,10 +209,50 @@ curl -X POST  $BASE/api/models/bulk -d '{"action":"reset","ids":["..."]}' # 批�
 | `unauthorized` / 401 | **停用该号** | — |
 | 5xx | 换号 | 8s |
 | 超时 | 换号 | 6s |
+| 「对话属于另一个账号」（200 + usage 全零） | 撤销亲和、换号；试遍仍不行 → 409 | — |
 
-挑号策略（设置里可切）：`lru`（默认，最久没用先上，摊平消耗）/ `rr`（轮询）/ `priority`（按 `priority` 字段）。
+挑号策略（设置里可切）：`lru`（默认，最久没用先上，摊平消耗）/ `rr`（轮询）/ `priority`（按 `priority` 字段）。开启会话亲和时，同一条对话会先钉住原号，策略只对**新对话**生效。
 
 **广告曝光**：上游按 session 统计曝光，没曝光会 403 `ads_required`，甚至返回 `200 + 空内容 + prompt_tokens:0` 的假响应。代理每次请求前按 TTL（默认 900s）走完三步：`/ads/next?slot=banner` → `POST /ads/impression` → `GET imp_url`（仅 `*.trygravity.*`）。
+
+---
+
+## 会话亲和（一条对话只能待在一个号上）
+
+上游会把**一条对话绑在首次服务它的账号上**。换号继续这条对话，它不会给你错误码，而是回：
+
+```
+HTTP 200  content-length: 411
+{"id":"chatcmpl-freepi-…","object":"chat.completion",
+ "choices":[{"index":0,"message":{"role":"assistant",
+   "content":"This conversation belongs to another free-pi account. Sharing or rotating accounts isn't allowed; use one account per person."},
+   "finish_reason":"stop"}],
+ "usage":{"prompt_tokens":0,"completion_tokens":0,"total_tokens":0}}
+```
+
+要点：**它是 200，usage 全零，那句话在 `content` 里**。当成正常补全透传下去，下游看到的就是「模型莫名其妙答了一句英文政策」，统计里也一条错都不会有。号池默认 `lru` 轮换，连续几轮天然会落到不同账号上——所以这个坑默认就会踩。
+
+代理的处理（`src/convo.js`）：
+
+| 环节 | 做法 |
+|---|---|
+| 判定 | 消息里**第一条 user 消息**归一化后哈希，作为这条对话的指纹 |
+| 钉号 | 指纹 → 账号 ID，成功后记下；后续同一指纹只等这个号 |
+| 冲突 | 认到那段占位 → `409 conversation_owner_conflict`，撤销亲和，换号再试 |
+| 流式 | 请求 `stream:1` 时上游若回非 SSE（就是这种情况），在写出响应头**之前**认掉并重试；万一真的以 SSE 分片到达，响应头已发出无法改状态码，但会如实记账为失败 |
+| 落盘 | `data/affinity.json`，TTL 120 分钟、上限 5000 条（LRU），重启后恢复——否则一重启所有进行中的对话都会撞占位 |
+
+实测（5 个号、真实上游）：
+
+```
+同一条对话 8 轮     → 8/8 成功，全部落在同一个号，亲和命中率 0.875
+5 条不同对话并发开    → 分散到 5 个号，无一次冲突
+重启后再续上一轮      → 命中恢复的亲和（hits 1 / misses 0），仍落原号
+```
+
+**别把它关掉**：`settings.conversationAffinity = false` 会让同一条对话每轮都可能换号，代价就是上面那段占位。诊断接口会在关闭时直接给 `affinity_off` 告警。
+
+指纹只取第一条 user 消息，所以客户端每轮重写 system 提示词、往后追加历史都不影响；但**换了开头就等于换了一条对话**，上游也是这么认的。
 
 ---
 
@@ -324,7 +369,7 @@ curl -s http://127.0.0.1:8899/api/ai/diagnose -H "Authorization: Bearer fpops-..
 ## 测试
 
 ```bash
-npm test              # 72 项：proxy 端到端 + 凭证识别 + AI 接口 + 号池调度 + 存储
+npm test              # 89 项：proxy 端到端 + 凭证识别 + AI 接口 + 号池调度 + 存储 + 会话亲和
 node scripts/smoke.mjs        # 对运行中的实例做 14 项冒烟
 node scripts/probe-ai.mjs     # 把 /api/ai/* 全打一遍（--selftest / --chat）
 node scripts/loadtest.mjs     # 并发压测（默认 20 并发，用 0 消耗的 particle）
@@ -487,6 +532,7 @@ LOG_FILE=logs/server.log node src/server.js
 |---|---|
 | 导入报「Clerk 浏览器会话令牌」 | 你贴的是浏览器 cookie，`__session` 只有 60 秒寿命，天生不能存 → 改用「＋ 浏览器连接」 |
 | 导入报「既不像 JWT 也不像 cookie」 | 粘的内容被截断/带了多余字符 → 只复制 `eyJ…` 那一段，或直接导导出文件 |
+| 下游收到一句英文 `This conversation belongs to another free-pi account…` | 这条对话在上游被别的号占了。确认 `settings.conversationAffinity` 是开的；确认客户端每轮都带着**同样的开头**；偶发在重启后第一轮属正常，代理会自愈。实在卡住就新建一条对话 |
 | 503 `no_account` | 号池空或全停用 → 加号 / 启用 |
 | 403 `model_disabled` | 该模型没开对外 → 后台「模型」页切换策略或单独开这个模型 |
 | 402 `model_requires_credits` | 上游说这模型要 premium credits；代理不会因此冷却账号 |

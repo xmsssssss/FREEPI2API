@@ -2,8 +2,19 @@
 import { createRouter, readJson, sendJson, sendError, clientIp, now, uuid, sha256 } from './util.js';
 import { looksFake200 } from './freepi.js';
 import { filterVisible, modelState } from './models.js';
+import {
+  ConversationAffinity,
+  conversationKey,
+  isOwnerConflictText,
+  looksLikeOwnerConflictPrefix,
+  ownerConflictIn,
+  OWNER_CONFLICT_TEXT,
+} from './convo.js';
 
 const estimateTokens = (text) => Math.ceil(String(text || '').length / 3.5);
+
+// 流式开头扣住多久还没判断出来就放行（正常首包 0.3–2s，扣留几乎不影响 TTFT）
+const STREAM_PROBE_MS = 3000;
 
 function messagesChars(messages) {
   let n = 0;
@@ -21,6 +32,20 @@ export function buildOpenAI(ctx) {
   const rpmHits = new Map(); // keyId -> [ts]
   // 单 key 在飞数：放 ctx 上，管理后台 / 诊断接口也要看
   const keyInflight = ctx.keyInflight instanceof Map ? ctx.keyInflight : new Map();
+  // 对话 → 账号 的亲和表：同一条对话固定走同一个号，避免上游看到「对话在换号」
+  // 挂在 ctx 上，管理后台 / 诊断接口也能读到命中率
+  const affinity = ctx.affinity instanceof ConversationAffinity ? ctx.affinity : new ConversationAffinity();
+  ctx.affinity = affinity;
+  const affinityStats = () => affinity.stats();
+  let affinityPrunedAt = 0;
+  // 顺手按 TTL 剪一次（最多 1 分钟一次），把设置里的上限落下去
+  const touchAffinity = () => {
+    const t = now();
+    if (t - affinityPrunedAt < 60_000) return;
+    affinityPrunedAt = t;
+    affinity.prune((store.settings.affinityTtlMin || 120) * 60_000);
+    affinity.max = Math.max(64, Number(store.settings.affinityMax) || 5000);
+  };
 
   const openaiError = (res, status, message, code, type = 'invalid_request_error') =>
     sendJson(res, status, { error: { message, type, param: null, code } });
@@ -204,7 +229,68 @@ export function buildOpenAI(ctx) {
 
     const wantsStream = body.stream === true;
     const startedAt = now();
-    const attempts = Math.max(1, Math.min(6, store.settings.maxAttempts || 3));
+    // ── 会话亲和 ────────────────────────────────────────────
+    // 上游把一条对话绑在首次服务它的账号上；换号继续会被回 200 + 占位句。
+    // 所以同一条对话必须固定一个号，宁可排队也不轮换。
+    const affinityOn = store.settings.conversationAffinity !== false;
+    const convKey = affinityOn ? conversationKey(body.messages) : null;
+    // 亲和号还在就只等它。挂了、被停用、过期、冷却太久 → 放掉，重新分配
+    const pinnedAccount = () => {
+      if (!convKey) return null;
+      const id = affinity.get(convKey);
+      if (!id) return null;
+      const acc = store.accounts.find((a) => a.id === id);
+      if (!acc || !acc.enabled || pool.isExpired(acc)) {
+        affinity.drop(convKey);
+        return null;
+      }
+      // 冷却太久就别干等了：放掉亲和，让它自然换号（换号可能撞占位，但总比 429 强）
+      if ((acc.cooldownUntil || 0) - now() > 5000) {
+        affinity.drop(convKey);
+        return null;
+      }
+      return id;
+    };
+    // 撞上「对话属于别的账号」时：既不冷却账号（不是号的错），也要记下来
+    const onOwnerConflict = (account, attempt, { recordNow = true } = {}) => {
+      affinity.dropFor(convKey, account.id);
+      lastError = {
+        code: 'conversation_owner_conflict',
+        status: 409,
+        message: '上游判定这条对话属于另一个账号（本代理换了号）',
+        reason:
+          '这条对话在上游已经被别的账号占用，继续用它只会一直拿到那句英文占位。新建一条对话即可恢复。',
+      };
+      log.warn('会话属于别的账号，撤销亲和后换号重试', {
+        account: account.label,
+        attempt: attempt + 1,
+        conversation: convKey ? convKey.slice(0, 8) : null,
+      });
+      if (!recordNow) return;
+      record({
+        ok: false,
+        model: resolved.id,
+        account,
+        key,
+        usage: { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 },
+        ms: now() - startedAt,
+        stream: wantsStream,
+        estimated: false,
+        status: 409,
+        reqId,
+        error: 'conversation_owner_conflict',
+        errorMessage: '上游返回「对话属于另一个 free-pi 账号」占位，已撤销亲和',
+      });
+    };
+    // 真的服务成功之后才记亲和：中途被广告闸/限流打回的号不该占用这条对话
+    const rememberOwner = (account) => {
+      if (!convKey) return;
+      touchAffinity();
+      affinity.set(convKey, account.id);
+    };
+    const maxAttempts = Math.max(1, Math.min(6, store.settings.maxAttempts || 3));
+    // 撞占位时要靠「多试几个号」找到真正的主人，所以按号池规模放宽尝试次数
+    const attempts = convKey ? Math.max(maxAttempts, Math.min(6, pool.capacity())) : maxAttempts;
     const tried = new Set();
     let fatal = false;
     const clientGone = { value: false };
@@ -221,9 +307,13 @@ export function buildOpenAI(ctx) {
 
     for (let attempt = 0; attempt < attempts; attempt++) {
       let lease;
+      // 亲和的号这一轮已经试过了，就不能再拿它当目标（否则会把自己排进一个永远不来的队列）
+      let pinId = pinnedAccount();
+      if (pinId && tried.has(pinId)) pinId = null;
       try {
         lease = await pool.acquire({
           exclude: tried,
+          accountId: pinId || undefined,
           timeoutMs: store.settings.poolWaitMs || 25000,
           deadline: waitDeadline,
         });
@@ -336,6 +426,39 @@ export function buildOpenAI(ctx) {
           continue;
         }
 
+        // 上游对「这条对话属于别的账号」回的是 200 + 普通 JSON，即使请求里 stream:1
+        // 也一样——只是 content-type 不是 SSE。这时还没写出任何响应头，必须先认掉。
+        if (wantsStream) {
+          const ctype = String(upstream.headers.get('content-type') || '');
+          if (!ctype.includes('text/event-stream')) {
+            const text = await upstream.text().catch(() => '');
+            let json = null;
+            try {
+              json = JSON.parse(text);
+            } catch {
+              /* 不是 JSON，下面按异常处理 */
+            }
+            if (json && ownerConflictIn(json)) {
+              release({ ok: true });
+              onOwnerConflict(account, attempt);
+              continue;
+            }
+            lastError = {
+              code: 'upstream_not_streaming',
+              status: 502,
+              message: '上游对 stream=1 回了非 SSE 响应',
+            };
+            release({
+              ok: false,
+              cooldownMs: store.settings.cooldown.server || 8000,
+              code: 'upstream_not_streaming',
+              reason: `上游未返回 SSE（content-type: ${ctype || '空'}）`,
+            });
+            log.warn('流式请求上游未回 SSE', { account: account.label, contentType: ctype });
+            continue;
+          }
+        }
+
         // ── 流式 ──
         if (wantsStream) {
           res.writeHead(200, {
@@ -348,6 +471,7 @@ export function buildOpenAI(ctx) {
           const usage = { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 };
           let sawContent = false;
           let outChars = 0;
+          let outText = ''; // 前若干字符，用来认「对话属于别的账号」那句占位
           let buf = '';
           const started = now();
 
@@ -376,6 +500,7 @@ export function buildOpenAI(ctx) {
                   const delta = obj.choices?.[0]?.delta || {};
                   if (delta.content || delta.reasoning_content || delta.tool_calls) sawContent = true;
                   if (typeof delta.content === 'string') outChars += delta.content.length;
+                  if (typeof delta.content === 'string' && outText.length < 400) outText += delta.content;
                   else if (typeof delta.reasoning_content === 'string') outChars += delta.reasoning_content.length;
                   if (obj.usage) {
                     usage.prompt_tokens = obj.usage.prompt_tokens ?? usage.prompt_tokens;
@@ -395,7 +520,10 @@ export function buildOpenAI(ctx) {
             res.off('close', onClose);
           }
 
-          const fake = usage.prompt_tokens === 0 && usage.completion_tokens === 0 && !sawContent;
+          // 占位如果是以 SSE 分片到的，响应头早发出去了，没法再改状态码；
+          // 但至少要如实记账、撤销亲和，别把它算成一次成功补全。
+          const ownerHit = isOwnerConflictText(outText);
+          const fake = !ownerHit && usage.prompt_tokens === 0 && usage.completion_tokens === 0 && !sawContent;
           // 上游只在 stream_options.include_usage 时回 usage；拿不到就按实际流出的字符估，别瞎填常数
           const estimated = !usage.prompt_tokens && !usage.completion_tokens;
           if (estimated) {
@@ -405,9 +533,32 @@ export function buildOpenAI(ctx) {
           } else if (!usage.total_tokens) {
             usage.total_tokens = (usage.prompt_tokens || 0) + (usage.completion_tokens || 0);
           }
+          if (ownerHit) {
+            // 已经在流里把话发出去了，改不了状态码。记账记成失败、撤销亲和、
+            // 让下游下次新建对话；不再续用这条被污染的亲和。
+            record({
+              ok: false,
+              model: resolved.id,
+              account,
+              key,
+              usage: { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 },
+              ms: now() - started,
+              stream: true,
+              estimated: false,
+              status: 409,
+              reqId,
+              error: 'conversation_owner_conflict',
+              errorMessage: '流式返回了「对话属于另一个账号」占位（响应头已发出，无法改状态码）',
+            });
+            release({ ok: true });
+            onOwnerConflict(account, attempt, { recordNow: false });
+            log.warn('流式命中会话占位：已发出，只能事后记账', { account: account.label });
+            return;
+          }
           record({ ok: !fake, model: resolved.id, account, key, usage, ms: now() - started, stream: true, estimated, status: 200, reqId });
           release({ ok: !fake, cooldownMs: fake ? store.settings.cooldown.ads_required || 2000 : 0, code: fake ? 'ads_required' : null, reason: fake ? '流式返回空内容（广告闸）' : '' });
           if (fake) log.warn('流式疑似假 200（广告闸）', { account: account.label });
+          else rememberOwner(account);
           return;
         }
 
@@ -418,6 +569,13 @@ export function buildOpenAI(ctx) {
           json = JSON.parse(text);
         } catch {
           /* ignore */
+        }
+
+        // 占位：上游把这条对话判给别的账号了（200 + 一句话 + usage 全零）
+        if (json && ownerConflictIn(json)) {
+          release({ ok: true }); // 账号本身没问题，不冷却、不计失败
+          onOwnerConflict(account, attempt);
+          continue;
         }
 
         if (json && looksFake200(json)) {
@@ -438,6 +596,7 @@ export function buildOpenAI(ctx) {
         const estimated = !json?.usage;
         record({ ok: true, model: json?.model || resolved.id, account, key, usage, ms: now() - t0, stream: false, estimated, status: upstream.status, reqId });
         release({ ok: true });
+        rememberOwner(account);
 
         res.writeHead(upstream.status, {
           'content-type': 'application/json; charset=utf-8',
@@ -478,19 +637,26 @@ export function buildOpenAI(ctx) {
     }
 
     // 全部账号都失败（或上游给了不可重试的业务拒绝）
-    const status = fatal
-      ? lastError?.status && lastError.status >= 400 && lastError.status <= 499
-        ? lastError.status
-        : 502
-      : lastError?.status === 429
-        ? 429
-        : 503;
+    // 会话冲突不是「服务挂了」，是这条对话在上游被别的号占了：给它 409，
+    // 别落成 503 让客户端以为是本代理的问题、白白重试。
+    const conflict = lastError?.code === 'conversation_owner_conflict';
+    const status = conflict
+      ? 409
+      : fatal
+        ? lastError?.status && lastError.status >= 400 && lastError.status <= 499
+          ? lastError.status
+          : 502
+        : lastError?.status === 429
+          ? 429
+          : 503;
     const code = lastError?.code || 'upstream_error';
-    const msg = fatal
-      ? lastError?.reason || lastError?.message || '上游拒绝了这次请求'
-      : lastError
-        ? `所有可用账号都失败：${code} ${lastError.message || ''}`.trim()
-        : '号池没有可用账号';
+    const msg = conflict
+      ? lastError?.reason || lastError?.message || '这条对话在上游属于另一个账号'
+      : fatal
+        ? lastError?.reason || lastError?.message || '上游拒绝了这次请求'
+        : lastError
+          ? `所有可用账号都失败：${code} ${lastError.message || ''}`.trim()
+          : '号池没有可用账号';
     record({
       ok: false,
       model: resolved.id,
@@ -505,7 +671,7 @@ export function buildOpenAI(ctx) {
       error: code,
       errorMessage: msg,
     });
-    return openaiError(res, status, msg, code, fatal ? 'invalid_request_error' : 'server_error');
+    return openaiError(res, status, msg, code, fatal || conflict ? 'invalid_request_error' : 'server_error');
   });
 
   function record({ ok, model, account, key, usage, ms, stream, estimated, status, reqId, error = null, errorMessage = null, phase = 'chat', endpoint = 'chat' }) {

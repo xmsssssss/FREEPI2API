@@ -83,6 +83,9 @@ export function buildAdminApi(ctx) {
       retryBudgetMs: s.retryBudgetMs || 0,
       maxAttempts: s.maxAttempts,
       captureStreamUsage: s.captureStreamUsage,
+      conversationAffinity: s.conversationAffinity !== false,
+      affinityTtlMin: s.affinityTtlMin || 120,
+      affinityMax: s.affinityMax || 5000,
       sessionTtlHours: s.sessionTtlHours,
       statsDays: s.statsDays,
       requestRetention: s.requestRetention,
@@ -214,6 +217,8 @@ export function buildAdminApi(ctx) {
         pool: poolStatus,
       },
       concurrency: pool.queueInfo(),
+      // 会话亲和命中率：偏低说明总在换号，迟早撞「对话属于另一个账号」
+      affinity: ctx.affinity?.stats?.() || null,
       keys: store.keys.length,
       today,
       totals: st.totals,
@@ -703,11 +708,13 @@ export function buildAdminApi(ctx) {
     'poolMaxQueue',
     'retryBudgetMs',
     'maxAttempts',
+    'affinityTtlMin',
+    'affinityMax',
     'sessionTtlHours',
     'statsDays',
     'requestRetention',
   ]);
-  const BOOL_SETTINGS = new Set(['allowUnknownModels', 'captureStreamUsage']);
+  const BOOL_SETTINGS = new Set(['allowUnknownModels', 'captureStreamUsage', 'conversationAffinity']);
 
   r.patch('/api/settings', need(async (req, res) => {
     if (!requireAdmin(req, res)) return;

@@ -9,12 +9,18 @@ import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { Freepi, looksFake200 } from '../src/freepi.js';
+import { OWNER_CONFLICT_TEXT } from '../src/convo.js';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 // ── 假上游状态 ────────────────────────────────────────────
-const up = { inflight: new Map(), maxInflight: new Map(), ads: 0, chats: 0, paths: [] };
+const up = { inflight: new Map(), maxInflight: new Map(), ads: 0, chats: 0, paths: [], convServed: [] };
+
+// 上游的会话绑定表：对话标记 → 首次服务它的 token
+const convOwners = new Map();
+// 上游回给「对话被别的账号占用」时的原句
+const PLACEHOLDER = OWNER_CONFLICT_TEXT;
 
 function track(token) {
   const n = (up.inflight.get(token) || 0) + 1;
@@ -72,6 +78,40 @@ const fakeUpstream = http.createServer(async (req, res) => {
   if (url.pathname === '/v1/chat/completions') {
     const body = JSON.parse(await readAll(req));
     up.chats += 1;
+
+    // 模拟上游的会话绑定：同一条对话换账号 → 200 + 占位句 + usage 全零
+    // 只在消息里带标记时才生效，免得干扰其它用例的号池轮转
+    const first = typeof body.messages?.[0]?.content === 'string' ? body.messages[0].content : '';
+    if (first.includes('CONVBLOCK')) {
+      return json(res, 200, {
+        id: 'chatcmpl-conflict',
+        object: 'chat.completion',
+        created: Math.floor(Date.now() / 1000),
+        model: body.model,
+        choices: [
+          { index: 0, message: { role: 'assistant', content: PLACEHOLDER }, finish_reason: 'stop' },
+        ],
+        usage: { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 },
+      });
+    }
+    if (first.includes('CONVBIND')) {
+      const owner = convOwners.get(first);
+      if (owner && owner !== token) {
+        return json(res, 200, {
+          id: 'chatcmpl-conflict',
+          object: 'chat.completion',
+          created: Math.floor(Date.now() / 1000),
+          model: body.model,
+          choices: [
+            { index: 0, message: { role: 'assistant', content: PLACEHOLDER }, finish_reason: 'stop' },
+          ],
+          usage: { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 },
+        });
+      }
+      if (!owner) convOwners.set(first, token);
+      up.convServed.push(token);
+    }
+
     // 模拟上游的付费墙：403 + model_requires_credits，换号也没用
     if (body.model === 'solar-pro-4') {
       return json(res, 403, {
@@ -244,7 +284,10 @@ test('统计：按模型/账号/Key 聚合，tokens 不为 0', async () => {
   assert.ok(r.json.totals.requests >= 2, '至少 2 次请求');
   assert.ok(r.json.totals.promptTokens > 0, 'prompt tokens 应大于 0');
   assert.ok(r.json.byModel.some((m) => m.model === 'particle'), '应有 particle 的桶');
-  assert.ok(r.json.byAccount.length >= 2, '两次请求应摊到两个账号');
+  // 默认开着会话亲和，同一条对话会固定在一个号上，所以这里不再断言「摊到两个账号」，
+  // 只要求每个桶都带上了账号标签（按账号聚合这件事本身还有效）
+  assert.ok(r.json.byAccount.length >= 1);
+  assert.ok(r.json.byAccount.every((a) => 'label' in a), '按账号聚合应带账号标签');
   assert.ok(r.json.byKey.length >= 1);
 });
 
@@ -259,17 +302,24 @@ test('每号严格 1 并发：4 个并发请求不会把同一账号打到 2 并
 });
 
 test('401 的账号会被自动停用，其余账号继续服务', async () => {
-  await call('/api/accounts/import', { method: 'POST', body: { payload: ['bad-token-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx'] } });
-  const r = await call('/v1/chat/completions', {
-    method: 'POST',
-    key: apiKey,
-    body: { model: 'particle', messages: [{ role: 'user', content: 'hi' }] },
-  });
-  assert.equal(r.status, 200, '好账号应兜住');
-  const acc = await call('/api/accounts');
-  const bad = acc.json.accounts.find((a) => a.masked.includes('bad-tok'));
-  assert.ok(bad, '坏账号应在列表里');
-  assert.equal(bad.enabled, false, '坏账号应被停用');
+  // 这条用例要的是「挨个试号直到试到坏号」，所以临时关掉会话亲和，
+  // 否则同一条对话会被钉在好号上，坏号永远轮不到。
+  await call('/api/settings', { method: 'PATCH', body: { conversationAffinity: false } });
+  try {
+    await call('/api/accounts/import', { method: 'POST', body: { payload: ['bad-token-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx'] } });
+    const r = await call('/v1/chat/completions', {
+      method: 'POST',
+      key: apiKey,
+      body: { model: 'particle', messages: [{ role: 'user', content: 'hi' }] },
+    });
+    assert.equal(r.status, 200, '好账号应兜住');
+    const acc = await call('/api/accounts');
+    const bad = acc.json.accounts.find((a) => a.masked.includes('bad-tok'));
+    assert.ok(bad, '坏账号应在列表里');
+    assert.equal(bad.enabled, false, '坏账号应被停用');
+  } finally {
+    await call('/api/settings', { method: 'PATCH', body: { conversationAffinity: true } });
+  }
 });
 
 test('号池空 → 503 且快速返回（不干等 25s）', async () => {
@@ -406,6 +456,75 @@ test('设置可改，且冷却时间生效到号池状态', async () => {
   assert.equal(r.status, 200);
   assert.equal(r.json.settings.cooldown.hourly_ceiling, 120000);
   assert.equal(r.json.settings.maxAttempts, 2);
+});
+
+// ── 会话亲和（上游按对话绑账号）──────────────────────────
+test('会话亲和：同一条对话的第二轮仍落在同一个账号', async () => {
+  const marker = 'CONVBIND 同一条对话';
+  up.convServed.length = 0;
+
+  const r1 = await call('/v1/chat/completions', {
+    method: 'POST',
+    key: apiKey,
+    body: { model: 'particle', messages: [{ role: 'user', content: marker }] },
+  });
+  assert.equal(r1.status, 200);
+  assert.equal(r1.json.choices[0].message.content, 'pong');
+
+  // 第二轮：历史往后加。号池是 lru，如果不做亲和这里必换号
+  const r2 = await call('/v1/chat/completions', {
+    method: 'POST',
+    key: apiKey,
+    body: {
+      model: 'particle',
+      messages: [
+        { role: 'user', content: marker },
+        { role: 'assistant', content: 'pong' },
+        { role: 'user', content: '继续' },
+      ],
+    },
+  });
+  assert.equal(r2.status, 200);
+  assert.equal(r2.json.choices[0].message.content, 'pong', '第二轮不该拿到占位句');
+
+  // 两次都由同一个 token 服务
+  assert.equal(new Set(up.convServed).size, 1, `两轮应落同一账号，实际 ${[...new Set(up.convServed)].length} 个`);
+
+  const ov = await call('/api/overview');
+  assert.ok(ov.json.affinity, '/api/overview 应暴露亲和统计');
+  assert.ok(ov.json.affinity.hitRate > 0, '第二轮应命中亲和');
+});
+
+test('上游回「对话属于另一个账号」占位 → 认成 409，不当成功', async () => {
+  const r = await call('/v1/chat/completions', {
+    method: 'POST',
+    key: apiKey,
+    body: { model: 'particle', messages: [{ role: 'user', content: 'CONVBLOCK 触发占位' }] },
+  });
+  assert.equal(r.status, 409, `应返回 409，实际 ${r.status}：${r.text?.slice(0, 160)}`);
+  assert.equal(r.json.error.code, 'conversation_owner_conflict');
+  assert.match(r.json.error.message, /账号/);
+
+  // 记账里能查到，别让它悄悄溜过去
+  const errs = await call('/api/ai/errors');
+  const grp = errs.json.groups.find((g) => g.code === 'conversation_owner_conflict');
+  assert.ok(grp, '错误统计里应有 conversation_owner_conflict');
+  assert.ok(grp.playbook?.fix?.length, '应带上中文手册');
+});
+
+test('关掉会话亲和会退化成「可能换号」', async () => {
+  const off = await call('/api/settings', { method: 'PATCH', body: { conversationAffinity: false } });
+  assert.equal(off.status, 200);
+  assert.equal(off.json.settings.conversationAffinity, false);
+
+  const d = await call('/api/ai/diagnose');
+  assert.ok(
+    d.json.findings.some((f) => f.id === 'affinity_off'),
+    '诊断应提示亲和被关掉了',
+  );
+
+  const on = await call('/api/settings', { method: 'PATCH', body: { conversationAffinity: true } });
+  assert.equal(on.json.settings.conversationAffinity, true);
 });
 
 // ── 纯函数单测 ────────────────────────────────────────────

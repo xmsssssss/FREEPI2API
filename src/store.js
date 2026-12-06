@@ -25,8 +25,18 @@ const DEFAULT_SETTINGS = {
   poolMaxQueue: 0,
   // 一次请求跨重试的总等待预算：0 = 等于 poolWaitMs（旧行为会把 poolWaitMs 乘上 maxAttempts）
   retryBudgetMs: 0,
+  // 会话亲和：同一条对话钉在同一台账号上。关掉会退回「每轮可能换号」，
+  // 上游就会回 "This conversation belongs to another free-pi account"。
+  conversationAffinity: true,
+  affinityTtlMin: 120, // 一条对话闲置多久后不再占用亲和
+  affinityMax: 5000, // 亲和表上限（LRU）
   maxAttempts: 3,
   captureStreamUsage: true,
+  // 会话亲和：同一条对话固定走同一个账号。上游把对话绑定到首次服务它的账号，
+  // 跨账号续聊会返回 200 + 一句占位（usage 全零）。关掉就退回逐轮换号。
+  conversationAffinity: true,
+  affinityTtlMin: 120, // 对话多久没动静就忘掉亲和
+  affinityMax: 5000, // 最多记多少条对话
   sessionTtlHours: 72 * 7,
   statsDays: 90,
   requestRetention: 500,

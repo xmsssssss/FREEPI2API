@@ -89,6 +89,15 @@ const adminApi = buildAdminApi(ctx);
 const aiApi = buildAiApi(ctx);
 const openaiApi = buildOpenAI(ctx);
 
+// 会话亲和落盘：不持久化的话，一重启所有正在进行的对话都会撞
+// 「这条对话属于另一个账号」——200 个号时按尝试次数根本找不回原来的主人。
+const affinityFile = path.join(dataDir, 'affinity.json');
+const affinityRestored = ctx.affinity.attach(affinityFile, {
+  log,
+  validIds: new Set(store.accounts.map((a) => a.id)),
+});
+if (affinityRestored) log.info('会话亲和已恢复', { entries: affinityRestored, file: affinityFile });
+
 const CORS = {
   'access-control-allow-origin': '*',
   'access-control-allow-headers': 'authorization, content-type, x-requested-with',
@@ -251,6 +260,11 @@ function shutdown(sig) {
 }
 
 function finalize() {
+  try {
+    ctx.affinity?.close?.();
+  } catch (e) {
+    console.error('会话亲和刷盘失败', e.message);
+  }
   try {
     store.close();
   } catch (e) {
