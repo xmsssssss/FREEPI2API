@@ -14,6 +14,9 @@ WORKDIR /app
 COPY package.json ./
 COPY src ./src
 COPY public ./public
+# 只带这一个脚本：忘了管理员密码时要在镜像里改 /data/store.json，
+# 没有它就只能挂宿主目录进来跑。其余 scripts/ 仍不进镜像。
+COPY scripts/reset-password.mjs ./scripts/reset-password.mjs
 
 # 以 node 用户跑：/data 必须提前建好并改归属，否则命名卷初始化时是 root，
 # 写 store.json 会 EACCES（这是这类镜像最常见的翻车点）
