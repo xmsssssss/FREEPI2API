@@ -1,33 +1,10 @@
 # 单副本部署。注意：号池的「每号 1 并发」状态在进程内存里（busy 集合 + 等待队列），
 # 起 2 个副本会让同一个上游账号被两边同时打到 2 并发 → 上游 429 concurrent，
 # 而且两边都不知道对方在跑。要扩容量只能加账号，不能加副本。
+#
+# mihomo 不在这里 —— 它跑在下面这个容器**内部**（deploy/docker-entrypoint.sh 拉起）。
+# 因为出口代理只服务本进程，走 127.0.0.1，同一个网络命名空间里最省事。
 services:
-  # ── mihomo sidecar：把订阅展开成「每号一个出口」─────────────────
-  # 只当多端口出口用（listeners），不跑 TUN —— 所以不需要 NET_ADMIN，
-  # 也不需要任何权限提升。端口一个都不映射到宿主机：external-controller
-  # 只在 compose 网络内可见，freepi2api 通过 http://mihomo:9090 访问。
-  #
-  # 真正的节点由 freepi2api 后台的「同步节点」通过 external-controller 推送
-  # （PUT /configs，只改内存不落盘）。所以这份 config.yaml 只负责把控制器
-  # 和监听开出来，节点订阅地址在后台填。
-  mihomo:
-    image: metacubex/mihomo:latest
-    container_name: fp2a-mihomo
-    restart: unless-stopped
-    init: true
-    command: ["-d", "/data", "-f", "/mihomo/config.yaml"]
-    configs:
-      - source: mihomo-base
-        target: /mihomo/config.yaml
-    volumes:
-      # provider 缓存 + 规则集缓存落这里；换掉不影响 /data 里的账号数据
-      - mihomo-data:/data
-    logging:
-      driver: json-file
-      options:
-        max-size: "5m"
-        max-file: "2"
-
   freepi2api:
     build: .
     image: freepi2api:0.1.0
@@ -48,16 +25,21 @@ services:
       # 可选：覆盖上游地址 / 默认模型
       FREEPI_BASE_URL: "${FREEPI_BASE_URL:-}"
       DEFAULT_MODEL: "${DEFAULT_MODEL:-}"
-      # mihomo sidecar 的坐标。只在后台「出口（mihomo）」没被手动改过时生效，
+      #
+      # ── 出口（容器内 mihomo）─────────────────────────────────
+      # 下面三个只在后台「出口（mihomo）」表单没被手动改过时生效；
       # 改过之后环境变量不会再冲掉你的设置。
-      MIHOMO_API_URL: "${MIHOMO_API_URL:-http://mihomo:9090}"
-      MIHOMO_PROXY_HOST: "${MIHOMO_PROXY_HOST:-mihomo}"
-
-    depends_on:
-      - mihomo
+      #
+      # 自带 mihomo 就保持 1。想在容器外另跑一份 / 接到别的机器上，改 0 并把
+      # MIHOMO_API_URL 指过去（记得那边要允许外部访问控制器）。
+      FP2A_MIHOMO: "${FP2A_MIHOMO:-1}"
+      MIHOMO_API_URL: "${MIHOMO_API_URL:-http://127.0.0.1:9090}"
+      MIHOMO_CONFIG_PATH: "${MIHOMO_CONFIG_PATH:-/data/mihomo/config.yaml}"
 
     volumes:
-      # store.json 落在这里：账号、Key、统计都在这一个文件里，别用匿名卷
+      # store.json 落在这里：账号、key、统计都在这一个文件里，别用匿名卷。
+      # mihomo 的 provider 缓存和它自己的 config.yaml 也在里面（/data/mihomo），
+      # 所以节点分配跟着一起持久化，容器重启不用重同步。
       - freepi2api-data:/data
 
     healthcheck:
@@ -69,7 +51,7 @@ services:
       interval: 30s
       timeout: 5s
       retries: 3
-      start_period: 20s
+      start_period: 25s
 
     # 收到 SIGTERM 后 server.js 会先 flush store.json 再退出，给够时间
     stop_grace_period: 20s
@@ -86,9 +68,3 @@ services:
 volumes:
   freepi2api-data:
     driver: local
-  mihomo-data:
-    driver: local
-
-configs:
-  mihomo-base:
-    file: ./deploy/mihomo.config.yaml

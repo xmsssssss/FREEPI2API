@@ -91,6 +91,66 @@ for (const tokens of copyLines) {
 }
 say(`镜像文件：${copied} 个文件（.dockerignore 跳过 ${skipped} 个）→ ${image}`);
 
+// ── 镜像结构断言：单容器双进程（node + mihomo）────────────────
+// 本地没有 docker，所以这一节把「只有 build 或运行时才会炸」的坑用文本断言提前抓出来。
+// 这里最容易翻车的是 docker-entrypoint.sh 存成了 CRLF —— 容器里会报
+// /bin/sh^M: not found，日志里完全看不出是换行符的问题。
+let failed = 0;
+const problems = [];
+const bad = (msg) => problems.push(msg);
+
+const shRel = 'usr/local/bin/docker-entrypoint.sh';
+const shAbs = path.join(image, shRel);
+if (!fs.existsSync(shAbs)) {
+  bad('deploy/docker-entrypoint.sh 没被 COPY 进镜像（容器会起不来）');
+} else {
+  const buf = fs.readFileSync(shAbs);
+  if (buf.includes(0x0d)) bad(`${shRel} 含 CRLF —— 容器里会变成 /bin/sh^M: not found，必须存成 LF`);
+  const txt = buf.toString('utf8');
+  if (!/^#!\/bin\/sh/.test(txt)) bad(`${shRel} 缺 #!/bin/sh`);
+  if (!/exec "\$@"/.test(txt)) bad(`${shRel} 没把主进程 exec 出去 —— node 必须留在前台，否则日志/退出码/信号全乱`);
+  if (!/MIHOMO_CONFIG_PATH/.test(txt)) bad(`${shRel} 没读 MIHOMO_CONFIG_PATH，会跟后台落盘路径分叉`);
+  if (!/mihomo\.config\.yaml/.test(txt)) bad(`${shRel} 没引用初始配置模板`);
+}
+
+if (!/^FROM\s+metacubex\/mihomo/m.test(dockerfile)) {
+  bad('Dockerfile 缺少从 metacubex/mihomo 取二进制的阶段');
+}
+if (!/^COPY\s+--from=mihomo-bin\s+\/out\/mihomo\s+\/usr\/local\/bin\/mihomo\s*$/m.test(dockerfile)) {
+  bad('Dockerfile 没把阶段 1 抠出来的 mihomo 二进制 COPY 进运行时镜像');
+}
+if (!/chmod[^\n]*docker-entrypoint\.sh/.test(dockerfile)) {
+  bad('Dockerfile 没给 docker-entrypoint.sh 加执行位（Windows 上 checkout 带不了这个位）');
+}
+if (!/ENTRYPOINT\s+\[[^\]]*docker-entrypoint\.sh/.test(dockerfile)) {
+  bad('Dockerfile 的 ENTRYPOINT 没指向 docker-entrypoint.sh');
+}
+if (!/mkdir[^\n]*\/data\/mihomo/.test(dockerfile)) {
+  bad('Dockerfile 没预建 /data/mihomo —— mihomo 以 node 用户跑会写不进去');
+}
+if (!/^CMD\s+\[/m.test(dockerfile)) {
+  bad('Dockerfile 没有 CMD，entrypoint 会没有东西可 exec');
+}
+
+const tplRel = 'deploy/mihomo.config.yaml';
+const tplAbs = path.join(image, tplRel);
+if (!fs.existsSync(tplAbs)) {
+  bad(`${tplRel} 没被 COPY 进镜像（entrypoint 首次启动要拿它生成配置）`);
+} else {
+  const t = fs.readFileSync(tplAbs, 'utf8');
+  // entrypoint 用 sed 改这一行来对齐控制器端口，必须是顶格裸 key
+  if (!/^external-controller:/m.test(t)) {
+    bad(`${tplRel} 里没有顶格的 external-controller 行，entrypoint 的 sed 会白改`);
+  }
+  if (/\r/.test(t)) bad(`${tplRel} 含 CRLF`);
+}
+
+for (const p of problems) say(`  ✘ ${p}`);
+if (!problems.length) {
+  say('  ✔ 单容器双进程结构：entrypoint + mihomo 二进制 + 初始配置 + LF 换行');
+}
+failed += problems.length;
+
 // ── 在复刻目录里真跑 ─────────────────────────────────────
 const child = spawn(process.execPath, ['src/server.js'], {
   cwd: image,
@@ -127,7 +187,6 @@ const ready = new Promise((resolve, reject) => {
   });
 });
 
-let failed = 0;
 try {
   const p = await ready;
   say(`容器内启动成功：127.0.0.1:${p}（cwd=${image}，DATA_DIR=${dataDir}）`);

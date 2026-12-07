@@ -1,6 +1,9 @@
 // mihomo 联动 + 代理隧道。全离线：假 mihomo API + 假 CONNECT 代理 + 假目标站点。
 import test, { before, after } from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import http from 'node:http';
 import net from 'node:net';
 import { Mihomo } from '../src/mihomo.js';
@@ -113,17 +116,35 @@ function makeStore(over = {}) {
 }
 
 // ── 配置生成 ─────────────────────────────────────────────
-test('buildConfig：external-controller 一律绑 0.0.0.0，只保留端口', () => {
-  // sidecar 部署时 apiUrl 的主机名是容器名（mihomo），写进 mihomo 自己的
-  // 配置会让它绑到一个自己解析不了的名字上——所以只要端口
-  const store = makeStore({ apiUrl: 'http://mihomo:9090' });
-  const y = new Mihomo({ store }).buildConfig([]);
-  // 带冒号的地址会被引号包住（合法 YAML 字符串），断言容得下引号
+test('buildConfig：external-controller 只取端口，绑定地址按可达性选', () => {
+  // 同容器（默认部署）：本进程从 127.0.0.1 连它 → 它也绑回环，最收敛
+  const mk = (apiUrl) => new Mihomo({ store: makeStore({ apiUrl }) }).buildConfig([]);
+  assert.match(mk('http://127.0.0.1:9090'), /external-controller: "?127\.0\.0\.1:9090"?/);
+  assert.match(mk('http://localhost:9091'), /external-controller: "?127\.0\.0\.1:9091"?/);
+  assert.match(mk('http://[::1]:9092'), /external-controller: "?127\.0\.0\.1:9092"?/);
+
+  // 要在外面连进来（另一台机器 / 另一个容器）→ 只能绑 0.0.0.0；
+  // 而且 apiUrl 里的主机名不该出现在它自己的配置里（它解析不了）
+  const y = mk('http://mihomo:9090');
   assert.match(y, /external-controller: "?0\.0\.0\.0:9090"?/);
   assert.doesNotMatch(y, /mihomo:9090/, 'apiUrl 里的容器名不该出现在它自己的配置里');
+  assert.match(mk('http://host.docker.internal:19090'), /external-controller: "?0\.0\.0\.0:19090"?/);
+});
 
-  const store2 = makeStore({ apiUrl: 'http://host.docker.internal:19090' });
-  assert.match(new Mihomo({ store: store2 }).buildConfig([]), /external-controller: "?0\.0\.0\.0:19090"?/);
+test('buildConfig：listeners 绑回环还是 0.0.0.0 取决于 proxyHost', () => {
+  const ports = [{ node: 'n', port: 21001, group: 'fp-g-1', listener: 'fp-l-1' }];
+  const mk = (proxyHost) => new Mihomo({ store: makeStore({ proxyHost }) }).buildConfig(ports);
+
+  // 本进程从回环连这些端口 → 只开回环（容器内默认就是这种）
+  assert.match(mk('127.0.0.1'), /listen: "?127\.0\.0\.1"?/);
+  for (const h of ['localhost', '::1', '[::1]', ' 127.0.0.1 ']) {
+    assert.match(mk(h), /listen: "?127\.0\.0\.1"?/, `proxyHost=${h}`);
+  }
+
+  // 要连的是别的机器上 / 别的容器里的 mihomo → 绑回环就没人能连进来
+  for (const h of ['10.0.0.5', 'mihomo', 'host.docker.internal']) {
+    assert.match(mk(h), /listen: "?0\.0\.0\.0"?/, `proxyHost=${h}`);
+  }
 });
 
 test('buildConfig：只有 secret 存在时才写 secret 行', () => {
@@ -227,6 +248,80 @@ test('sync：拉节点 → 测速 → 取最快的 N 个 → 推 listeners', asy
   assert.match(mihomo.configs[1], /listeners:/);
   assert.match(mihomo.configs[1], /proxy: fp-g-1/);
   assert.equal(store.settings.mihomo.lastSyncSummary.picked.length, 2);
+});
+
+// ── 配置落盘：容器重启后节点分配不该丢 ────────────────────
+test('persist：把配置原子写到 configPath（目录自动建，临时文件不残留）', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'fp2a-persist-'));
+  const file = path.join(dir, 'nested', 'config.yaml');
+  try {
+    const m = new Mihomo({ store: makeStore({ configPath: file }), log: { warn() {} } });
+    const cfg = m.buildConfig([]);
+    assert.equal(m.persist(cfg), true);
+    assert.equal(fs.readFileSync(file, 'utf8'), cfg);
+    assert.equal(fs.existsSync(`${file}.tmp`), false, '原子写之后不该留下临时文件');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('persist：没配 configPath 就不写盘（本地开发不该凭空产生文件）', () => {
+  const m = new Mihomo({ store: makeStore({ configPath: '' }), log: { warn() {} } });
+  assert.equal(m.persist('any'), false);
+});
+
+test('persist：写不进去只告警，不抛 —— 落盘不该挡住本次生效', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'fp2a-bad-'));
+  const warned = [];
+  try {
+    // 把一个目录当文件写：写临时文件可能成功，但 rename 过去必然失败（跨平台一致）
+    const m = new Mihomo({ store: makeStore({ configPath: dir }), log: { warn: (s) => warned.push(s) } });
+    assert.equal(m.persist('x'), false);
+    assert.equal(warned.length, 1, '应该有一条告警');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(`${dir}.tmp`, { force: true });
+  }
+});
+
+test('sync：成功后把最终配置落盘（重启后不用重同步）', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'fp2a-sync-'));
+  const file = path.join(dir, 'config.yaml');
+  try {
+    mihomo.configs.length = 0;
+    mihomo.nodes = [];
+    mihomo.delays = new Map([
+      ['香港01', 80],
+      ['日本02', 120],
+    ]);
+    const store = makeStore({ configPath: file });
+    const r = await new Mihomo({ store, log: { info() {}, warn() {} } }).sync({ accountCount: 2 });
+    assert.equal(r.persisted, true);
+    const disk = fs.readFileSync(file, 'utf8');
+    assert.match(disk, /listeners:/, '磁盘上必须留下带 listeners 的完整配置');
+    assert.equal(disk, mihomo.configs.at(-1), '落盘内容 == 最后一次推给 mihomo 的内容');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('sync：失败时中间态不落盘，磁盘上那份好配置必须原样留着', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'fp2a-mid-'));
+  const file = path.join(dir, 'config.yaml');
+  const good = '# 上一次成功的完整配置（含 listeners）\n';
+  fs.writeFileSync(file, good);
+  try {
+    mihomo.configs.length = 0;
+    mihomo.nodes = [];
+    mihomo.delays = new Map(); // 全挂
+    const store = makeStore({ configPath: file });
+    const m = new Mihomo({ store, log: { info() {}, warn() {} } });
+    await assert.rejects(() => m.sync({ accountCount: 1 }), (e) => e.code === 'mihomo_all_dead');
+    assert.equal(mihomo.configs.length, 1, '只推过中间态那一份');
+    assert.equal(fs.readFileSync(file, 'utf8'), good, '旧配置不能被半成品盖掉');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test('sync：节点不够时 short 报出来，而不是硬塞重复节点', async () => {

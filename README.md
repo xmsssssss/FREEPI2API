@@ -159,14 +159,17 @@ freepi2api/
 │  ├─ loadtest.mjs 并发压测：成功率 / 分位延迟 / 池内并发峰值 / queue_full 比例
 │  ├─ scale-bench.mjs 号池规模压测：200 账号下 pump/pick/派发吞吐（纯内存）
 │  ├─ check-image.mjs 没有 docker 也能验镜像：按 Dockerfile 的 COPY 复刻文件系统真跑一遍
+│  ├─ check-entrypoint.sh 用 POSIX sh 真跑容器启动脚本的每条分支（需 sh，CI 可跑）
 │  ├─ verify-connect.mjs 连接流程 + cookie 拒绝的现场验收
 │  ├─ probe-conversation.mjs 单次判定：上游到底按什么认「同一条对话」（内容 vs sessionId）
 │  ├─ probe-conv-hop.mjs 一条多轮对话穿过号池，看第几轮会撞「属于另一个账号」
 │  ├─ probe-affinity-spread.mjs 多条不同对话并发进池，验证摊开与亲和命中
 │  └─ check-ui.mjs 前端 action/id 一致性自检
 ├─ test/          node:test：假上游+并发断言（proxy）、凭证识别（token）、AI 接口（ai）、号池调度（concurrency）、存储（store）、会话亲和（convo）、拟人化（stealth）、mihomo 出口与代理隧道（mihomo）
-├─ deploy/mihomo.config.yaml  sidecar 的初始配置（只开控制器，规则全直连）
-├─ Dockerfile / docker-compose.yml 单副本部署（号池是内存态，不能多副本）+ mihomo sidecar
+├─ deploy/
+│  ├─ mihomo.config.yaml     容器内 mihomo 的初始配置（首次启动生成，之后归后台管）
+│  └─ docker-entrypoint.sh   先起 mihomo，等控制器就绪，再 exec node
+├─ Dockerfile / docker-compose.yml 单副本部署（号池是内存态，不能多副本）；mihomo 编进同一个镜像
 ├─ data/store.json 运行时数据（600 权限，已在 .gitignore）
 ├─ data/requests.jsonl 请求明细（append-only，可随时删，不影响统计）
 ├─ data/affinity.json 会话亲和表（可删，删了等于让所有进行中的对话重新认号）
@@ -258,28 +261,33 @@ curl -X POST  $BASE/api/models/bulk -d '{"action":"reset","ids":["..."]}' # 批�
 
 ### mihomo 跑在哪
 
-**首选：compose 自带的 sidecar，零安装。** `docker-compose.yml` 里已经有一个 `mihomo` 服务，用官方镜像 `metacubex/mihomo:latest`：
+**直接装在应用容器里，跟 node 同一个容器。** 没有第二个容器，没有 sidecar。
 
-- 只当多端口出口用（`listeners`），**不跑 TUN**，所以不需要 `NET_ADMIN` 或任何特权
-- `external-controller` 绑 `0.0.0.0:9090`，但**一个端口都不映射到宿主机**——只有本 compose 网络里的 `freepi2api` 能连
-- 初始配置是 `deploy/mihomo.config.yaml`（只开控制器，规则 `MATCH,DIRECT`），通过 compose 的 `configs` 只读注入
-- `freepi2api` 那边已经用环境变量打底好了：`MIHOMO_API_URL=http://mihomo:9090`、`MIHOMO_PROXY_HOST=mihomo`，`depends_on` 也挂上了
+- `Dockerfile` 是多阶段的：阶段 1 从官方镜像 `metacubex/mihomo:latest` 把二进制抠出来（不写死路径，构建时探测并跑一遍 `-v`，架构不匹配当场失败），阶段 2 是 `node:22-alpine` 把它 `COPY` 进来
+- `deploy/docker-entrypoint.sh` 先把 mihomo 拉起来（后台），等控制器就绪，再 `exec node`。**node 始终是前台主进程**——容器日志、退出码、信号全按 node 来
+- 出口代理只服务本进程：账号走 `127.0.0.1:<port>`。同一个网络命名空间里这件事零成本；拆两个容器反而要多处理容器名解析、端口可达性、谁先起来
+- 只当多端口出口用（`listeners`），**不跑 TUN**，所以不需要 `NET_ADMIN`、不需要 privileged、不需要 `cap_add`
+- 一个端口都不映射到宿主机
 
-也就是说 `docker compose up -d` 之后**什么都不用配**，直接去后台填订阅地址点同步。
+所以 `docker compose up -d --build` 之后就完事了，`MIHOMO_API_URL` 默认就是 `http://127.0.0.1:9090`。
 
-> 环境变量只在后台这两个字段「没被手动改过」时生效。你在后台改过 `apiUrl` / `proxyHost`，之后重启不会被冲掉（`apiUrlTouched` / `proxyHostTouched` 标记落盘）。
+顺带白拿一个好处：**配置会落盘**。mihomo 的 `PUT /configs` 只改内存，所以同步完的配置同时写进 `/data/mihomo/config.yaml`——正好是 entrypoint 交给它 `-f` 的那个文件。容器重启后读同一份，每号出口端口原样回来，不用回后台重同步。
 
-**也可以接外部 mihomo**：自己已经有 mihomo、或者要让多台机器共用一个出口池时，把 `apiUrl` 填成它的 `external-controller`（同机 `127.0.0.1:9090`、同网络 `mihomo:9090`、跨机 `http://10.0.0.5:9090`），`proxyHost` 填本进程连它的主机名，然后 `docker compose up -d --scale mihomo=0` 之类的把自带那个停掉。
+> 落盘顺序是「先让 mihomo 接受，再写文件」：它认了才说明配置合法，反过来一旦被拒，重启就卡在这份坏配置上起不来。同步中途失败（比如测速全挂）也不会写入中间态。
+
+**也可以接外部的 mihomo**：`FP2A_MIHOMO=0` 关掉自带那份，`apiUrl` 填它的 `external-controller`（跨机 `http://10.0.0.5:9090`），`proxyHost` 填本进程连它的主机名。这时 `listeners` 会自动绑 `0.0.0.0`（见下表）。
+
+> 环境变量只在后台这几个字段「没被手动改过」时生效。改过之后重启不会被冲掉（`apiUrlTouched` / `proxyHostTouched` / `configPathTouched` 标记落盘）。
 
 ### 前置
 
-- mihomo（Clash.Meta）**1.19+**（`listeners` 带 `proxy` 字段的版本）
+- 自带的那份是 mihomo（Clash.Meta）**1.19+**——`listeners` 带 `proxy` 字段的版本才有这能力
 - 订阅必须是 **clash YAML**（机场地址一般加 `&flag=clash`）。base64 分享链接不支持——那种格式得自己转协议，交给 mihomo 更省事
-- mihomo 要能出网（拉订阅、连节点）
+- 容器要能出网（拉订阅、连节点）
 
 ### 用法
 
-后台「设置 → 出口（mihomo）」填**订阅地址**（其余三项 sidecar 已经填好了），然后点**同步节点并分配**：
+后台「设置 → 出口（mihomo）」填**订阅地址**——这是唯一必须自己填的一项，其余都已预填成内置的地址——然后点**同步节点并分配**：
 
 点完之后发生这些事：
 
@@ -318,13 +326,14 @@ rules:
 
 | 事项 | 说明 |
 |---|---|
-| **会覆盖 mihomo 的运行配置** | 走 `PUT /configs` 的 `payload`，只改内存不落盘。mihomo 重启后回到你自己的配置，重新点一次同步即可 |
+| **会覆盖 mihomo 的运行配置** | 走 `PUT /configs` 的 `payload`。同步成功后同一份配置还会写到 `MIHOMO_CONFIG_PATH`（容器里是 `/data/mihomo/config.yaml`，跟 entrypoint 的 `-f` 是同一个文件），所以容器重启后节点分配自动回来 |
 | **节点不够会短** | 订阅只有 5 个可用节点、你有 95 个号 → 前 5 个号分到端口，其余 94 个**仍然直连**。接口会回 `warning` 和 `short` 数字，不会硬塞重复节点 |
 | **端口占用** | 起始端口 20001 往后顺延，号多就要一段连续端口。别和 mihomo 自己的 `mixed-port` 撞 |
-| **出口主机** | `listeners` 绑在 mihomo 那台机器上（`listen: 0.0.0.0`），本进程要连的地址由 `proxyHost` 决定。用自带 sidecar 时是 `mihomo`（compose 已用环境变量填好）；mihomo 在宿主机、freepi2api 在容器里时填 `host.docker.internal` |
-| **`external-controller` 一律绑 `0.0.0.0`** | `apiUrl` 里的主机名是「本进程怎么找到它」，容器场景下是容器名。把容器名写进 mihomo 自己的配置会让它绑到一个自己解析不了的名字上，所以只取端口、绑全接口 |
+| **出口主机与 listener 绑定** | `listeners` 的 `listen` 跟着 `proxyHost` 走：`proxyHost` 是回环（`127.0.0.1`/`localhost`/`::1`）就只绑 `127.0.0.1`，否则绑 `0.0.0.0` 好让别的机器连进来。内置部署两边都是回环 |
+| **`external-controller` 只取端口** | `apiUrl` 的 hostname 是「本进程怎么找到它」，不等于「它该绑哪儿」，何况容器名它自己压根解析不了。所以：回环 → 绑 `127.0.0.1`，其余 → 绑 `0.0.0.0` |
+| **mihomo 进程挂了** | entrypoint 里有看护：它退出就把主进程也带走，容器整体重启（`restart: unless-stopped`）。不会出现「node 活着但出口全废」这种静默状态 |
 | **账号顺序稳定** | 按 `accountId` 字典序分配。账号列表抖动不会让某个号悄悄换出口——一条对话换 IP 比不换更容易被盯 |
-| **mihomo 挂了会怎样** | 已有的隧道是 keep-alive 的，短时间内还能用；新连接会失败，表现为上游请求报 `proxy_connect_failed`。`/api/mihomo/probe` 能立刻查出来 |
+| **隧道断了会怎样** | 已有连接是 keep-alive 的，短时间内还能用；新连接会失败，表现为上游请求报 `proxy_connect_failed`。`/api/mihomo/probe` 能立刻查出来 |
 
 ### 接口
 
@@ -490,7 +499,7 @@ curl -s http://127.0.0.1:8899/api/ai/diagnose -H "Authorization: Bearer fpops-..
 ## 测试
 
 ```bash
-npm test              # 126 项：proxy 端到端 + 凭证识别 + AI 接口 + 号池调度 + 存储 + 会话亲和 + 拟人化
+npm test              # 132 项：proxy 端到端 + 凭证识别 + AI 接口 + 号池调度 + 存储 + 会话亲和 + 拟人化 + mihomo
 node scripts/smoke.mjs        # 对运行中的实例做 14 项冒烟
 node scripts/probe-ai.mjs     # 把 /api/ai/* 全打一遍（--selftest / --chat）
 node scripts/loadtest.mjs     # 并发压测（默认 20 并发，用 0 消耗的 particle）
@@ -520,9 +529,10 @@ node scripts/check-ui.mjs     # 前端 data-act / id 一致性
 随机源、单号日上限按本地日切窗口、冷却抖动开关、同号最短间隔。
 
 `test/mihomo.test.mjs` 用假 mihomo API + 假 CONNECT 代理 + 假目标站点跑通整条链：配置生成（provider 段、
-单成员 select 组、listener 引用组名、特殊字符转义）、`/version` 的 meta 校验、secret 错误映射、
-连不上时的 `mihomo_unreachable`、sync 的「测速→取最快 N→两次 reload」、节点不够时 `short`、
-测速全挂、代理隧道的 GET/POST/响应头/`proxyFetch` 回退。
+单成员 select 组、listener 引用组名、特殊字符转义）、`external-controller` 与 `listeners` 的绑定地址按可达性
+选择、`/version` 的 meta 校验、secret 错误映射、连不上时的 `mihomo_unreachable`、sync 的「测速→取最快 N→
+两次 reload」、节点不够时 `short`、测速全挂、配置原子落盘（临时文件不残留、写不进去只告警）、
+成功才落盘而失败不盖掉旧配置、代理隧道的 GET/POST/响应头/`proxyFetch` 回退。
 
 `test/ai.test.mjs` 单独覆盖诊断接口：未认证一律 401、aiToken 独立鉴权、chat key 只读（`selftest` 403）、
 预检失败进统计且带 `phase`、按 `x-request-id` 反查、`diagnose` 的 findings/checks、
@@ -608,24 +618,39 @@ docker compose logs -f
 | `volumes: freepi2api-data:/data` | 账号、Key、统计全在 `store.json` 一个文件里，务必用命名卷，别用匿名卷 |
 | `stop_grace_period: 20s` | `SIGTERM` 后服务先拒掉排队、等在飞请求跑完、刷盘，再退出；默认 10s 可能不够 |
 | `logging: max-size 10m × 3` | 日志走 stdout，由 docker 自己轮转，不然磁盘会被吃满 |
-| `init: true` | PID 1 不是 Node，信号能正常转达 |
+| `init: true` | entrypoint 先起 mihomo 再 `exec node`。node 是 PID 1 的替代者，但 mihomo 是它之前 fork 出来的兄弟进程，收尸要靠一层 init——不加会攒僵尸 |
 | `healthcheck` | 容器内 `node -e fetch('/healthz')`，不额外装 curl |
+| `start_period: 25s` | entrypoint 最多等 mihomo 控制器 20s 才交出去，探活得让过这段 |
 
 镜像本身也是非 root 跑的（`USER node`，`/data` 预建并 chown）。如果改成 **bind mount**（`./data:/data`），要自己 `chown 1000:1000 ./data`，否则写 `store.json` 会 EACCES。
+
+`mihomo` 就在这个镜像里（多阶段构建从 `metacubex/mihomo` 抠二进制过来），不需要额外的服务或镜像。
 
 手工 `docker run` 等价写法：
 
 ```bash
 docker build -t freepi2api .
 docker run -d --name freepi2api -p 8899:8899 -v freepi2api-data:/data \
-  -e ADMIN_PASSWORD=你的密码 freepi2api
+  --init -e ADMIN_PASSWORD=你的密码 freepi2api
 ```
+
+`--init` 别省。不想用自带那份 mihomo 时加 `-e FP2A_MIHOMO=0`。
 
 **没有 docker 也能验镜像**（按 Dockerfile 的 `COPY` + `.dockerignore` 复刻出容器里到底有什么，在里面真跑一遍，并把 `HEALTHCHECK` 那条命令原样执行）：
 
 ```bash
-node scripts/check-image.mjs   # 4 项：启动 / healthz / DATA_DIR 可写 / 健康检查退出码
+node scripts/check-image.mjs   # 启动 / healthz / DATA_DIR 可写 / 健康检查退出码
+                               # + 单容器双进程结构（entrypoint、mihomo 二进制、配置模板、CRLF 检查）
 ```
+
+**容器启动脚本单独验**（用 POSIX sh 真跑 `deploy/docker-entrypoint.sh` 的每条分支：首次生成配置、
+已有配置不覆盖、端口回落、二进制缺失、看护把主进程带走……）：
+
+```bash
+sh scripts/check-entrypoint.sh
+```
+
+> 它必须用 `sh` 跑，Windows 原生没有。有 WSL / Linux / macOS 就行，CI 里也能直接跑。
 
 **systemd**：见 `deploy/freepi2api.service`（已带 `UMask=0077`、`ProtectSystem` 等收紧项）。
 
@@ -686,7 +711,7 @@ LOG_FILE=logs/server.log node src/server.js
 - 假 200 的识别是启发式（`prompt_tokens=0` + 空内容），上游改花样可能需要跟着调。
 - 流式请求一旦回了 200 头就没法换号重试（只能中断），非流式才能安全重试。
 - **`store.json` 的落盘是异步的**：快照里不含请求明细，实测 27KB 时 stringify 0.24ms + 后台异步写 2.5ms，事件循环上只花那 0.24ms。关机走同步 `store.close()`，保证退出前一定在盘上。
-- **拟人化管不了出口 IP**：号池共享一个 IP 时，人格和抖动做得再像，上游按 IP 聚类一次就能把整个池子串起来。每号独立出口走 mihomo（见上节），需要你自己有 mihomo 和一份 clash 订阅。
+- **拟人化管不了出口 IP**：号池共享一个 IP 时，人格和抖动做得再像，上游按 IP 聚类一次就能把整个池子串起来。每号独立出口走 mihomo（见上节，mihomo 已编进镜像，只需要自己有一份 clash 订阅）。
 - 路线图：账号分组 / 按时段限流 / Prometheus 指标 / 多用户分权。
 
 ---

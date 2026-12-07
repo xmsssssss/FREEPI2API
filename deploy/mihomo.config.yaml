@@ -1,12 +1,15 @@
-# freepi2api 的 mihomo sidecar 初始配置。
+# 容器内 mihomo 的**初始**配置。
 #
-# 只干一件事：把 external-controller 和 listener 能力开出来，让 freepi2api
-# 能把订阅展开成「每号一个出口」。不做全局代理、不跑 TUN、不改系统路由，
-# 所以这个容器不需要 NET_ADMIN 或任何特权。
+# 只在首次启动时被 deploy/docker-entrypoint.sh 拷到 /data/mihomo/config.yaml，
+# 之后那个文件归 freepi2api 管：后台点「同步节点」时它会把带 listeners 的完整配置
+# 覆盖写进去，再 PUT /configs 让 mihomo 立即加载。
 #
-# 节点不在这里配。后台「设置 → 出口（mihomo）」填订阅地址，点「同步节点
-# 并分配」，freepi2api 会通过 PUT /configs 推一份带 listeners 的配置过来
-# ——只改内存不落盘，mihomo 重启后回到这份文件。重启后重新点一次同步即可。
+# 为什么两地同一份：mihomo 的 PUT /configs 只改内存，重启就丢。把落盘和加载绑在
+# 一起之后，容器重启 → 读到同一份 → 每个账号的出口端口原样回来，不用重同步。
+#
+# 这份模板只干一件事：把 external-controller 和 listener 能力开出来，
+# 让 freepi2api 能把订阅展开成「每号一个出口」。不做全局代理、不跑 TUN、
+# 不改系统路由 —— 所以这个容器不需要 NET_ADMIN，也不需要任何特权。
 
 mixed-port: 7890
 allow-lan: false
@@ -14,13 +17,13 @@ mode: rule
 log-level: warning
 ipv6: false
 
-# 必须绑 0.0.0.0：freepi2api 在另一个容器里，绑 127.0.0.1 它连不进来。
-# 没有 secret 是故意的——这个端口不映射到宿主机，只有本 compose 网络
-# 里的容器能访问。如果这台机器上还有别的容器，自己加个 secret，然后在
-# freepi2api 后台的同一张表单里填上。
-external-controller: 0.0.0.0:9090
+# 同一个容器内，绑回环就够，没必要 0.0.0.0。
+# 端口由 entrypoint 按 MIHOMO_API_URL 改写，保持一致。
+# 后台同步过节点之后，这个值会被 buildConfig() 写成 0.0.0.0:<port> ——
+# 那是为了让「mihomo 跑在别的机器上」这种接法也能连通，容器内无风险（端口没发布）。
+external-controller: 127.0.0.1:9090
 
-# 默认全部直连：这个容器不承担网关职责，只有 listeners 里显式绑了节点的
+# 默认全部直连：这个容器不承担网关职责，只有 listeners 里显式绑了节点出口的
 # 端口才会走代理。
 rules:
   - MATCH,DIRECT

@@ -56,6 +56,9 @@ const DEFAULT_SETTINGS = {
     delayTimeoutMs: 3000,
     topN: 0, // 0 = 跟启用账号数走
     providerName: 'freepi-sub',
+    // 生成的配置额外落到这个文件；空 = 只走内存态（PUT /configs），重启即丢。
+    // 容器里由 MIHOMO_CONFIG_PATH 打底成 /data/mihomo/config.yaml。
+    configPath: '',
     lastSyncAt: 0,
     lastSyncSummary: null,
     lastError: null,

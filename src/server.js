@@ -52,8 +52,11 @@ if (store.data._loadError) log.error('store.json 解析失败，已备份并重�
 if (process.env.FREEPI_BASE_URL) store.settings.freepiBaseUrl = process.env.FREEPI_BASE_URL.replace(/\/+$/, '');
 if (process.env.DEFAULT_MODEL) store.settings.defaultModel = process.env.DEFAULT_MODEL;
 
-// mihomo sidecar 的坐标。只在「还没被显式配过」时用环境变量打底，
+// 容器内 mihomo 的坐标。只在「还没被显式配过」时用环境变量打底，
 // 否则用户后台改过的地址每次重启都被冲掉。
+//
+// 默认就是 127.0.0.1：mihomo 跟 node 在同一个容器里（deploy/docker-entrypoint.sh
+// 拉起来的），不需要容器名，也不需要跨容器网络。
 store.settings.mihomo = store.settings.mihomo || {};
 if (process.env.MIHOMO_API_URL && !store.settings.mihomo.apiUrlTouched) {
   store.settings.mihomo.apiUrl = process.env.MIHOMO_API_URL.replace(/\/+$/, '');
@@ -63,6 +66,11 @@ if (process.env.MIHOMO_PROXY_HOST && !store.settings.mihomo.proxyHostTouched) {
 }
 if (process.env.MIHOMO_SECRET && !store.settings.mihomo.secret) {
   store.settings.mihomo.secret = process.env.MIHOMO_SECRET;
+}
+// 配置落盘路径：跟 entrypoint 传给 mihomo 的 -f 是同一个文件，
+// 所以容器重启后节点分配自动回来，不用回后台重同步。
+if (process.env.MIHOMO_CONFIG_PATH && !store.settings.mihomo.configPathTouched) {
+  store.settings.mihomo.configPath = process.env.MIHOMO_CONFIG_PATH;
 }
 
 const freepi = new Freepi({ store, log });

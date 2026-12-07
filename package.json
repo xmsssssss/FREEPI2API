@@ -1,22 +1,22 @@
 {
-    "name":  "freepi2api",
-    "version":  "0.1.0",
-    "private":  true,
-    "type":  "module",
-    "description":  "閹?freepi.ai 閻ㄥ嫬鍘ょ拹褰掝杺鎼达箑瀵橀幋鎰垼閸?OpenAI API閿涘苯鐢径姘冲閸欏嘲褰垮Ч鐘偓浣稿枎閸楃鐤嗙拠顫偓浣侯吀閻炲棗鎮楅崣棰佺瑢閻劑鍣虹紒鐔活吀",
-    "engines":  {
-                    "node":  "\u003e=20.11"
-                },
-    "scripts":  {
-                    "start":  "node src/server.js",
-                    "dev":  "node --watch src/server.js",
-                    "check":  "node --check src/server.js \u0026\u0026 node --check src/api.js \u0026\u0026 node --check src/ai.js \u0026\u0026 node --check src/metrics.js \u0026\u0026 node --check src/openai.js \u0026\u0026 node --check src/pool.js \u0026\u0026 node --check src/freepi.js \u0026\u0026 node --check src/store.js \u0026\u0026 node --check src/convo.js \u0026\u0026 node --check src/stealth.js \u0026\u0026 node --check src/netproxy.js \u0026\u0026 node --check src/mihomo.js \u0026\u0026 node --check src/util.js \u0026\u0026 node --check src/token.js \u0026\u0026 node --check src/models.js \u0026\u0026 node --check public/app.js",
-                    "check:ui":  "node scripts/check-ui.mjs",
-                    "test":  "node --test test/proxy.test.mjs test/token.test.mjs test/models.test.mjs test/ai.test.mjs test/concurrency.test.mjs test/store.test.mjs test/convo.test.mjs test/stealth.test.mjs test/mihomo.test.mjs",
-                    "smoke":  "node scripts/smoke.mjs"
-                },
-    "dependencies":  {
-
-                     },
-    "license":  "MIT"
+  "name": "freepi2api",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "把 freepi.ai 的免费额度包装成 OpenAI 兼容 API 的代理层：多账号池、并发调度、模型管理、统计与诊断",
+  "engines": {
+    "node": ">=20.11"
+  },
+  "scripts": {
+    "start": "node src/server.js",
+    "dev": "node --watch src/server.js",
+    "check": "node --check src/server.js && node --check src/api.js && node --check src/ai.js && node --check src/metrics.js && node --check src/openai.js && node --check src/pool.js && node --check src/freepi.js && node --check src/store.js && node --check src/convo.js && node --check src/stealth.js && node --check src/netproxy.js && node --check src/mihomo.js && node --check src/util.js && node --check src/token.js && node --check src/models.js && node --check public/app.js",
+    "check:ui": "node scripts/check-ui.mjs",
+    "check:image": "node scripts/check-image.mjs",
+    "check:entrypoint": "sh scripts/check-entrypoint.sh",
+    "test": "node --test test/proxy.test.mjs test/token.test.mjs test/models.test.mjs test/ai.test.mjs test/concurrency.test.mjs test/store.test.mjs test/convo.test.mjs test/stealth.test.mjs test/mihomo.test.mjs",
+    "smoke": "node scripts/smoke.mjs"
+  },
+  "dependencies": {},
+  "license": "MIT"
 }

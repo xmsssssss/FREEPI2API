@@ -841,9 +841,10 @@ export function buildAdminApi(ctx) {
             touched.push(`mihomo.${mk}`);
           }
         }
-        // 用户在后台亲手改过这两项之后，环境变量的默认值就不再覆盖它们
+        // 用户在后台亲手改过这三项之后，环境变量的默认值就不再覆盖它们
         if (v.apiUrl !== undefined) cur.apiUrlTouched = true;
         if (v.proxyHost !== undefined) cur.proxyHostTouched = true;
+        if (v.configPath !== undefined) cur.configPathTouched = true;
         continue;
       }
       if (NUMERIC_SETTINGS.has(k)) {
@@ -918,11 +919,21 @@ export function buildAdminApi(ctx) {
     return out;
   }
 
-  function mihomoStatus() {
+  async function mihomoStatus() {
     const s = store.settings.mihomo || {};
     const enabled = store.accounts.filter((a) => a.enabled);
+    // 探一下到底活着没有：内置那份是 entrypoint 拉起来的，起不来时最直观的信号就是这里
+    const ver = await ctx.mihomo.ping();
     return {
       settings: { ...MIHOMO_DEFAULTS, ...s },
+      // 自带的那份（FP2A_MIHOMO=0 时关掉了）
+      builtin: process.env.FP2A_MIHOMO !== '0',
+      alive: Boolean(ver),
+      version: ver?.version || null,
+      meta: Boolean(ver?.meta),
+      hint: ver
+        ? null
+        : '连不上 mihomo 的 external-controller。容器里自带的那份应该在启动时由 entrypoint 拉起——先看 docker logs 里有没有 mihomo 的报错',
       assigned: store.accounts
         .filter((a) => Number(a.proxyPort) > 0)
         .map((a) => ({
@@ -940,7 +951,7 @@ export function buildAdminApi(ctx) {
 
   r.get('/api/mihomo', need(async (req, res) => {
     if (!requireAdmin(req, res)) return;
-    sendJson(res, 200, mihomoStatus());
+    sendJson(res, 200, await mihomoStatus());
   }));
 
   r.post('/api/mihomo/sync', need(async (req, res) => {

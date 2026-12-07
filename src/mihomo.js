@@ -8,6 +8,8 @@
 //      单成员 select 组，避免节点重名/特殊字符的引用问题）
 //
 // 之后每个账号走自己的本地端口，出口就分开了。
+import { mkdirSync, renameSync, writeFileSync } from 'node:fs';
+import { dirname } from 'node:path';
 import { probeProxy, resetProxyAgents } from './netproxy.js';
 
 // mihomo 内置的虚拟出站，不是真节点
@@ -39,6 +41,10 @@ const DEFAULTS = {
   delayTestUrl: 'http://www.gstatic.com/generate_204',
   delayTimeoutMs: 3000,
   topN: 0, // 0 = 跟着启用账号数走
+  // 生成的配置额外落到这个文件。空 = 只走 PUT /configs（纯内存态，重启即丢）。
+  // 容器里由 MIHOMO_CONFIG_PATH 打底成 /data/mihomo/config.yaml —— 跟 entrypoint
+  // 给 mihomo 的 -f 是同一个文件，所以容器重启后节点分配原样回来，不用重同步。
+  configPath: '',
   providerName: 'freepi-sub',
   lastSyncAt: 0,
   lastSyncSummary: null,
@@ -88,17 +94,35 @@ export class Mihomo {
     }
   }
 
-  // mihomo 自己监听哪儿。apiUrl 里的 hostname 是「本进程怎么找到它」，
-  // sidecar 部署时是容器名（mihomo），写进它自己的配置会让它绑到一个
-  // 自己解析不了的名字上——所以一律绑 0.0.0.0，只取端口。
+  // mihomo 自己监听哪儿。apiUrl 的 hostname 是「本进程怎么找到它」，
+  // 不一定等于「它该绑哪儿」—— sidecar 时代是容器名（mihomo），写进它自己的
+  // 配置会绑到一个它解析不了的名字上。所以只取端口，绑定地址按可达性判断：
+  //   本进程从回环连 → 它也绑回环（最收敛，容器内就是这个场景）
+  //   本进程从外部连 → 它得绑 0.0.0.0，否则谁也连不进去
+  static isLoopback(h) {
+    const s = String(h || '')
+      .trim()
+      .toLowerCase()
+      .replace(/^\[|\]$/g, '');
+    return s === '127.0.0.1' || s === 'localhost' || s === '::1' || s === '0:0:0:0:0:0:0:1';
+  }
+
   controllerBind() {
     const o = this.opts();
     try {
       const u = new URL(o.apiUrl);
-      return `0.0.0.0:${u.port || 9090}`;
+      const host = Mihomo.isLoopback(u.hostname) ? '127.0.0.1' : '0.0.0.0';
+      return `${host}:${u.port || 9090}`;
     } catch {
-      return '0.0.0.0:9090';
+      return '127.0.0.1:9090';
     }
+  }
+
+  // listeners 绑哪儿：跟 proxyHost 是同一个判断 —— 本进程从回环连这些端口，
+  // 那就只开回环；要连的是别的机器上（或别的容器里）的 mihomo，就得开 0.0.0.0。
+  listenerBind() {
+    const o = this.opts();
+    return Mihomo.isLoopback(o.proxyHost) ? '127.0.0.1' : '0.0.0.0';
   }
 
   async api(path, init = {}) {
@@ -134,6 +158,18 @@ export class Mihomo {
     return this.api('/version');
   }
 
+  /**
+   * 快速探活：内置那份 mihomo 到底起没起来。失败不抛，返回 null。
+   * 用短超时（默认 1.5s）—— 它是给后台状态页和排障用的，不该拖慢接口。
+   */
+  async ping(timeoutMs = 1500) {
+    try {
+      return await this.api('/version', { timeoutMs });
+    } catch {
+      return null;
+    }
+  }
+
   proxies() {
     return this.api('/proxies');
   }
@@ -145,7 +181,36 @@ export class Mihomo {
     return this.api(`/proxies/${encodeURIComponent(name)}/delay?url=${u}&timeout=${t}`, { timeoutMs: t + 5000 });
   }
 
-  reload(payload) {
+  /**
+   * 把配置落到磁盘。失败只告警 —— 落盘是「重启后省一次重同步」的保险，
+   * 不是本次生效的前置条件（本次生效走 PUT /configs）。
+   */
+  persist(payload) {
+    const p = String(this.opts().configPath || '').trim();
+    if (!p) return false;
+    const tmp = `${p}.tmp`;
+    try {
+      mkdirSync(dirname(p), { recursive: true });
+      writeFileSync(tmp, payload, 'utf8');
+      // 同目录 rename 是原子的：就算 mihomo 正好在这时重启，也不会读到半截文件
+      renameSync(tmp, p);
+      return true;
+    } catch (e) {
+      this.log?.warn?.('mihomo：配置落盘失败（本次仍会生效，但重启后会回到旧配置）', {
+        path: p,
+        err: String(e.message || e).slice(0, 200),
+      });
+      return false;
+    }
+  }
+
+  /**
+   * 推配置给 mihomo。
+   * @param {object} [opts]  `persist` 默认 true。中间态（只带 provider、还没选好端口）
+   *   要传 false —— 否则一次失败的同步会把磁盘上那份好配置盖成没有 listeners 的。
+   */
+  reload(payload, { persist = true } = {}) {
+    if (persist) this.persist(payload);
     return this.api('/configs', { method: 'PUT', body: JSON.stringify({ path: '', payload }) });
   }
 
@@ -177,11 +242,9 @@ export class Mihomo {
         lines.push(`  - ${flow({ name: p.group, type: 'select', proxies: [p.node] })}`);
       }
       lines.push('listeners:');
+      const bind = this.listenerBind();
       for (const p of ports) {
-        // listen 用 0.0.0.0：mihomo 常和代理不在同一命名空间，绑回环就只有它自己能连
-        lines.push(
-          `  - ${flow({ name: p.listener, type: 'mixed', listen: '0.0.0.0', port: p.port, proxy: p.group })}`,
-        );
+        lines.push(`  - ${flow({ name: p.listener, type: 'mixed', listen: bind, port: p.port, proxy: p.group })}`);
       }
     }
     lines.push('rules:');
@@ -246,7 +309,9 @@ export class Mihomo {
     }
 
     this.log?.info?.('mihomo：推送 provider 配置', { provider: o.providerName });
-    await this.reload(this.buildConfig([]));
+    // 中间态不落盘：这一步只有 provider、没有 listeners。万一后面测速失败，
+    // 磁盘上应该留着上一次成功的那份完整配置，而不是这份半成品。
+    await this.reload(this.buildConfig([]), { persist: false });
 
     const names = await this.waitNodes();
     if (!names.length) {
@@ -276,7 +341,10 @@ export class Mihomo {
     }));
 
     const config = this.buildConfig(ports);
-    await this.reload(config);
+    // 先让 mihomo 接受，再落盘：它认了这份配置才说明合法，落盘之后重启才敢读。
+    // 反过来（先落盘再加载）一旦被拒，容器重启就会卡在这份坏配置上起不来。
+    await this.reload(config, { persist: false });
+    const persisted = this.persist(config);
     resetProxyAgents(); // 旧的隧道必须扔掉，否则还走老节点
 
     const result = {
@@ -285,6 +353,7 @@ export class Mihomo {
       alive: alive.length,
       picked: ports.map((p) => ({ node: p.node, port: p.port, delay: p.delay })),
       short: Math.max(0, Number(accountCount) - ports.length),
+      persisted,
       config,
     };
     this.store.settings.mihomo = {

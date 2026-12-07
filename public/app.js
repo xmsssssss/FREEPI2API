@@ -562,10 +562,11 @@ function renderLogs() {
 function mihomoLine(mh) {
   const s = mh.lastSyncSummary;
   if (mh.lastError?.message) return `上次失败（${new Date(mh.lastError.at).toLocaleString('zh-CN')}）：${mh.lastError.message}`;
-  if (!s) return '还没同步过。同步会改写 mihomo 的运行配置（不落盘，重启 mihomo 后要重来）。';
+  if (!s) return '还没同步过。同步会把订阅节点测速、取最快的若干个，每个绑一个本地端口并分配给账号。';
   const at = mh.lastSyncAt ? new Date(mh.lastSyncAt).toLocaleString('zh-CN') : '—';
   const parts = [`上次同步 ${at}`, `订阅节点 ${s.nodes}`, `可用 ${s.alive}`, `分出去 ${s.picked?.length || 0} 个`];
   if (s.short) parts.push(`缺 ${s.short} 个号没有端口（仍直连）`);
+  if (mh.configPath) parts.push('已落盘，容器重启不用重同步');
   return parts.join(' · ');
 }
 
@@ -655,13 +656,13 @@ function viewSettings() {
   </div>
 
   <div class="card">
-    <div class="card-head"><h2>出口（mihomo）</h2><span class="sub">把订阅展开成「每号一个出口 IP」</span></div>
+    <div class="card-head"><h2>出口（mihomo）</h2><span class="sub">容器内自带 mihomo，把订阅展开成「每号一个出口 IP」</span></div>
     <div class="card-body field-grid">
-      <label class="field">mihomo API<span class="hint">external-controller 地址</span><input type="text" id="m-apiUrl" value="${esc(mh.apiUrl || '')}" placeholder="http://127.0.0.1:9090" /></label>
-      <label class="field">secret<span class="hint">配置里的 secret，没设就留空</span><input type="text" id="m-secret" value="${esc(mh.secret || '')}" /></label>
-      <label class="field" style="grid-column:1/-1">订阅地址<span class="hint">必须是 clash YAML 订阅（机场一般加 <code>&flag=clash</code>）</span><input type="text" id="m-subscriptionUrl" value="${esc(mh.subscriptionUrl || '')}" placeholder="https://.../sub?token=...&flag=clash" /></label>
+      <label class="field">mihomo API<span class="hint">内置的那份就在 <code>http://127.0.0.1:9090</code>，不用改；接了外部 mihomo 才填它的地址</span><input type="text" id="m-apiUrl" value="${esc(mh.apiUrl || '')}" placeholder="http://127.0.0.1:9090" /></label>
+      <label class="field">secret<span class="hint">配置里的 secret，没设就留空（内置默认没有）</span><input type="text" id="m-secret" value="${esc(mh.secret || '')}" /></label>
+      <label class="field" style="grid-column:1/-1">订阅地址<span class="hint">必须是 clash YAML 订阅（机场一般加 <code>&amp;flag=clash</code>）。这是唯一必须自己填的一项</span><input type="text" id="m-subscriptionUrl" value="${esc(mh.subscriptionUrl || '')}" placeholder="https://.../sub?token=...&amp;flag=clash" /></label>
       <label class="field">起始端口<span class="hint">第 i 个节点 = 起始端口 + i</span><input type="number" id="m-basePort" min="1024" max="65000" value="${mh.basePort || 20001}" /></label>
-      <label class="field">出口主机<span class="hint">本进程连 mihomo 端口用的地址；docker 部署时填 <code>host.docker.internal</code></span><input type="text" id="m-proxyHost" value="${esc(mh.proxyHost || '127.0.0.1')}" /></label>
+      <label class="field">出口主机<span class="hint">本进程连这些端口用的地址；内置就是 <code>127.0.0.1</code>，mihomo 在别的机器上才需要改</span><input type="text" id="m-proxyHost" value="${esc(mh.proxyHost || '127.0.0.1')}" /></label>
       <label class="field">Top N<span class="hint">0 = 跟启用账号数一致</span><input type="number" id="m-topN" min="0" value="${mh.topN || 0}" /></label>
       <label class="field">测速 URL<input type="text" id="m-delayTestUrl" value="${esc(mh.delayTestUrl || 'http://www.gstatic.com/generate_204')}" /></label>
       <label class="field">混合端口<span class="hint">不影响分流，保留给人用</span><input type="number" id="m-mixedPort" min="1024" value="${mh.mixedPort || 7890}" /></label>
