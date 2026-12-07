@@ -165,7 +165,8 @@ freepi2api/
 │  ├─ probe-affinity-spread.mjs 多条不同对话并发进池，验证摊开与亲和命中
 │  └─ check-ui.mjs 前端 action/id 一致性自检
 ├─ test/          node:test：假上游+并发断言（proxy）、凭证识别（token）、AI 接口（ai）、号池调度（concurrency）、存储（store）、会话亲和（convo）、拟人化（stealth）、mihomo 出口与代理隧道（mihomo）
-├─ Dockerfile / docker-compose.yml 单副本部署（号池是内存态，不能多副本）
+├─ deploy/mihomo.config.yaml  sidecar 的初始配置（只开控制器，规则全直连）
+├─ Dockerfile / docker-compose.yml 单副本部署（号池是内存态，不能多副本）+ mihomo sidecar
 ├─ data/store.json 运行时数据（600 权限，已在 .gitignore）
 ├─ data/requests.jsonl 请求明细（append-only，可随时删，不影响统计）
 ├─ data/affinity.json 会话亲和表（可删，删了等于让所有进行中的对话重新认号）
@@ -253,17 +254,32 @@ curl -X POST  $BASE/api/models/bulk -d '{"action":"reset","ids":["..."]}' # 批�
 
 ## 出口分离（mihomo）
 
-拟人化之后剩下的那个洞就是 IP。这个功能把它补上：用 [mihomo](https://github.com/MetaCubeX/mihomo) 把一个机场订阅展开成 N 个本地端口，**每个端口固定走一个节点，每个账号绑一个端口**。
+拟人化之后剩下的那个洞就是 IP。这个功能把它补上：用 [mihomo](https://github.com/MetaCubeX/mihomo) 把一个机场订阅展开成 N 个端口，**每个端口固定走一个节点，每个账号绑一个端口**。
+
+### mihomo 跑在哪
+
+**首选：compose 自带的 sidecar，零安装。** `docker-compose.yml` 里已经有一个 `mihomo` 服务，用官方镜像 `metacubex/mihomo:latest`：
+
+- 只当多端口出口用（`listeners`），**不跑 TUN**，所以不需要 `NET_ADMIN` 或任何特权
+- `external-controller` 绑 `0.0.0.0:9090`，但**一个端口都不映射到宿主机**——只有本 compose 网络里的 `freepi2api` 能连
+- 初始配置是 `deploy/mihomo.config.yaml`（只开控制器，规则 `MATCH,DIRECT`），通过 compose 的 `configs` 只读注入
+- `freepi2api` 那边已经用环境变量打底好了：`MIHOMO_API_URL=http://mihomo:9090`、`MIHOMO_PROXY_HOST=mihomo`，`depends_on` 也挂上了
+
+也就是说 `docker compose up -d` 之后**什么都不用配**，直接去后台填订阅地址点同步。
+
+> 环境变量只在后台这两个字段「没被手动改过」时生效。你在后台改过 `apiUrl` / `proxyHost`，之后重启不会被冲掉（`apiUrlTouched` / `proxyHostTouched` 标记落盘）。
+
+**也可以接外部 mihomo**：自己已经有 mihomo、或者要让多台机器共用一个出口池时，把 `apiUrl` 填成它的 `external-controller`（同机 `127.0.0.1:9090`、同网络 `mihomo:9090`、跨机 `http://10.0.0.5:9090`），`proxyHost` 填本进程连它的主机名，然后 `docker compose up -d --scale mihomo=0` 之类的把自带那个停掉。
 
 ### 前置
 
-- mihomo（Clash.Meta）**1.19+**，`external-controller` 能被本进程访问（同机 `127.0.0.1:9090`，或者同一 docker network 里填 `mihomo:9090`）
+- mihomo（Clash.Meta）**1.19+**（`listeners` 带 `proxy` 字段的版本）
 - 订阅必须是 **clash YAML**（机场地址一般加 `&flag=clash`）。base64 分享链接不支持——那种格式得自己转协议，交给 mihomo 更省事
-- 你的 mihomo 至少要能出去（TUN/路由不是必需的，这个功能只用它当出口）
+- mihomo 要能出网（拉订阅、连节点）
 
 ### 用法
 
-后台「设置 → 出口（mihomo）」填四项：API 地址、secret、订阅地址、起始端口，然后点**同步节点并分配**。
+后台「设置 → 出口（mihomo）」填**订阅地址**（其余三项 sidecar 已经填好了），然后点**同步节点并分配**：
 
 点完之后发生这些事：
 
@@ -305,7 +321,8 @@ rules:
 | **会覆盖 mihomo 的运行配置** | 走 `PUT /configs` 的 `payload`，只改内存不落盘。mihomo 重启后回到你自己的配置，重新点一次同步即可 |
 | **节点不够会短** | 订阅只有 5 个可用节点、你有 95 个号 → 前 5 个号分到端口，其余 94 个**仍然直连**。接口会回 `warning` 和 `short` 数字，不会硬塞重复节点 |
 | **端口占用** | 起始端口 20001 往后顺延，号多就要一段连续端口。别和 mihomo 自己的 `mixed-port` 撞 |
-| **出口主机** | `listeners` 绑在 mihomo 那台机器上（`listen: 0.0.0.0`），本进程要连的地址由 `proxyHost` 决定。mihomo 在宿主机、freepi2api 在容器里时填 `host.docker.internal`；同一个 compose network 里填 `mihomo` |
+| **出口主机** | `listeners` 绑在 mihomo 那台机器上（`listen: 0.0.0.0`），本进程要连的地址由 `proxyHost` 决定。用自带 sidecar 时是 `mihomo`（compose 已用环境变量填好）；mihomo 在宿主机、freepi2api 在容器里时填 `host.docker.internal` |
+| **`external-controller` 一律绑 `0.0.0.0`** | `apiUrl` 里的主机名是「本进程怎么找到它」，容器场景下是容器名。把容器名写进 mihomo 自己的配置会让它绑到一个自己解析不了的名字上，所以只取端口、绑全接口 |
 | **账号顺序稳定** | 按 `accountId` 字典序分配。账号列表抖动不会让某个号悄悄换出口——一条对话换 IP 比不换更容易被盯 |
 | **mihomo 挂了会怎样** | 已有的隧道是 keep-alive 的，短时间内还能用；新连接会失败，表现为上游请求报 `proxy_connect_failed`。`/api/mihomo/probe` 能立刻查出来 |
 
@@ -473,7 +490,7 @@ curl -s http://127.0.0.1:8899/api/ai/diagnose -H "Authorization: Bearer fpops-..
 ## 测试
 
 ```bash
-npm test              # 124 项：proxy 端到端 + 凭证识别 + AI 接口 + 号池调度 + 存储 + 会话亲和 + 拟人化
+npm test              # 126 项：proxy 端到端 + 凭证识别 + AI 接口 + 号池调度 + 存储 + 会话亲和 + 拟人化
 node scripts/smoke.mjs        # 对运行中的实例做 14 项冒烟
 node scripts/probe-ai.mjs     # 把 /api/ai/* 全打一遍（--selftest / --chat）
 node scripts/loadtest.mjs     # 并发压测（默认 20 并发，用 0 消耗的 particle）

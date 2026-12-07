@@ -1,0 +1,26 @@
+# freepi2api 的 mihomo sidecar 初始配置。
+#
+# 只干一件事：把 external-controller 和 listener 能力开出来，让 freepi2api
+# 能把订阅展开成「每号一个出口」。不做全局代理、不跑 TUN、不改系统路由，
+# 所以这个容器不需要 NET_ADMIN 或任何特权。
+#
+# 节点不在这里配。后台「设置 → 出口（mihomo）」填订阅地址，点「同步节点
+# 并分配」，freepi2api 会通过 PUT /configs 推一份带 listeners 的配置过来
+# ——只改内存不落盘，mihomo 重启后回到这份文件。重启后重新点一次同步即可。
+
+mixed-port: 7890
+allow-lan: false
+mode: rule
+log-level: warning
+ipv6: false
+
+# 必须绑 0.0.0.0：freepi2api 在另一个容器里，绑 127.0.0.1 它连不进来。
+# 没有 secret 是故意的——这个端口不映射到宿主机，只有本 compose 网络
+# 里的容器能访问。如果这台机器上还有别的容器，自己加个 secret，然后在
+# freepi2api 后台的同一张表单里填上。
+external-controller: 0.0.0.0:9090
+
+# 默认全部直连：这个容器不承担网关职责，只有 listeners 里显式绑了节点的
+# 端口才会走代理。
+rules:
+  - MATCH,DIRECT

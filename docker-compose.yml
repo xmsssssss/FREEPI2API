@@ -2,6 +2,32 @@
 # 起 2 个副本会让同一个上游账号被两边同时打到 2 并发 → 上游 429 concurrent，
 # 而且两边都不知道对方在跑。要扩容量只能加账号，不能加副本。
 services:
+  # ── mihomo sidecar：把订阅展开成「每号一个出口」─────────────────
+  # 只当多端口出口用（listeners），不跑 TUN —— 所以不需要 NET_ADMIN，
+  # 也不需要任何权限提升。端口一个都不映射到宿主机：external-controller
+  # 只在 compose 网络内可见，freepi2api 通过 http://mihomo:9090 访问。
+  #
+  # 真正的节点由 freepi2api 后台的「同步节点」通过 external-controller 推送
+  # （PUT /configs，只改内存不落盘）。所以这份 config.yaml 只负责把控制器
+  # 和监听开出来，节点订阅地址在后台填。
+  mihomo:
+    image: metacubex/mihomo:latest
+    container_name: fp2a-mihomo
+    restart: unless-stopped
+    init: true
+    command: ["-d", "/data", "-f", "/mihomo/config.yaml"]
+    configs:
+      - source: mihomo-base
+        target: /mihomo/config.yaml
+    volumes:
+      # provider 缓存 + 规则集缓存落这里；换掉不影响 /data 里的账号数据
+      - mihomo-data:/data
+    logging:
+      driver: json-file
+      options:
+        max-size: "5m"
+        max-file: "2"
+
   freepi2api:
     build: .
     image: freepi2api:0.1.0
@@ -22,6 +48,13 @@ services:
       # 可选：覆盖上游地址 / 默认模型
       FREEPI_BASE_URL: "${FREEPI_BASE_URL:-}"
       DEFAULT_MODEL: "${DEFAULT_MODEL:-}"
+      # mihomo sidecar 的坐标。只在后台「出口（mihomo）」没被手动改过时生效，
+      # 改过之后环境变量不会再冲掉你的设置。
+      MIHOMO_API_URL: "${MIHOMO_API_URL:-http://mihomo:9090}"
+      MIHOMO_PROXY_HOST: "${MIHOMO_PROXY_HOST:-mihomo}"
+
+    depends_on:
+      - mihomo
 
     volumes:
       # store.json 落在这里：账号、Key、统计都在这一个文件里，别用匿名卷
@@ -53,3 +86,9 @@ services:
 volumes:
   freepi2api-data:
     driver: local
+  mihomo-data:
+    driver: local
+
+configs:
+  mihomo-base:
+    file: ./deploy/mihomo.config.yaml

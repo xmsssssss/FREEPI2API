@@ -88,6 +88,19 @@ export class Mihomo {
     }
   }
 
+  // mihomo 自己监听哪儿。apiUrl 里的 hostname 是「本进程怎么找到它」，
+  // sidecar 部署时是容器名（mihomo），写进它自己的配置会让它绑到一个
+  // 自己解析不了的名字上——所以一律绑 0.0.0.0，只取端口。
+  controllerBind() {
+    const o = this.opts();
+    try {
+      const u = new URL(o.apiUrl);
+      return `0.0.0.0:${u.port || 9090}`;
+    } catch {
+      return '0.0.0.0:9090';
+    }
+  }
+
   async api(path, init = {}) {
     const o = this.opts();
     const base = String(o.apiUrl || '').replace(/\/+$/, '');
@@ -144,7 +157,7 @@ export class Mihomo {
     lines.push('allow-lan: false');
     lines.push('mode: rule');
     lines.push('log-level: warning');
-    lines.push(`external-controller: ${yamlStr(this.controllerHostPort())}`);
+    lines.push(`external-controller: ${yamlStr(this.controllerBind())}`);
     if (o.secret) lines.push(`secret: ${yamlStr(o.secret)}`);
     lines.push('proxy-providers:');
     lines.push(`  ${o.providerName}:`);

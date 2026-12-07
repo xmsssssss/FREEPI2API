@@ -52,6 +52,19 @@ if (store.data._loadError) log.error('store.json 解析失败，已备份并重�
 if (process.env.FREEPI_BASE_URL) store.settings.freepiBaseUrl = process.env.FREEPI_BASE_URL.replace(/\/+$/, '');
 if (process.env.DEFAULT_MODEL) store.settings.defaultModel = process.env.DEFAULT_MODEL;
 
+// mihomo sidecar 的坐标。只在「还没被显式配过」时用环境变量打底，
+// 否则用户后台改过的地址每次重启都被冲掉。
+store.settings.mihomo = store.settings.mihomo || {};
+if (process.env.MIHOMO_API_URL && !store.settings.mihomo.apiUrlTouched) {
+  store.settings.mihomo.apiUrl = process.env.MIHOMO_API_URL.replace(/\/+$/, '');
+}
+if (process.env.MIHOMO_PROXY_HOST && !store.settings.mihomo.proxyHostTouched) {
+  store.settings.mihomo.proxyHost = process.env.MIHOMO_PROXY_HOST;
+}
+if (process.env.MIHOMO_SECRET && !store.settings.mihomo.secret) {
+  store.settings.mihomo.secret = process.env.MIHOMO_SECRET;
+}
+
 const freepi = new Freepi({ store, log });
 const metrics = new Metrics({ windowMs: 6 * 3600_000 });
 const pool = new Pool({ store, freepi, log, metrics });

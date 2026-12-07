@@ -841,6 +841,9 @@ export function buildAdminApi(ctx) {
             touched.push(`mihomo.${mk}`);
           }
         }
+        // 用户在后台亲手改过这两项之后，环境变量的默认值就不再覆盖它们
+        if (v.apiUrl !== undefined) cur.apiUrlTouched = true;
+        if (v.proxyHost !== undefined) cur.proxyHostTouched = true;
         continue;
       }
       if (NUMERIC_SETTINGS.has(k)) {

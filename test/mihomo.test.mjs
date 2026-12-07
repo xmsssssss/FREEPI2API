@@ -113,6 +113,24 @@ function makeStore(over = {}) {
 }
 
 // ── 配置生成 ─────────────────────────────────────────────
+test('buildConfig：external-controller 一律绑 0.0.0.0，只保留端口', () => {
+  // sidecar 部署时 apiUrl 的主机名是容器名（mihomo），写进 mihomo 自己的
+  // 配置会让它绑到一个自己解析不了的名字上——所以只要端口
+  const store = makeStore({ apiUrl: 'http://mihomo:9090' });
+  const y = new Mihomo({ store }).buildConfig([]);
+  // 带冒号的地址会被引号包住（合法 YAML 字符串），断言容得下引号
+  assert.match(y, /external-controller: "?0\.0\.0\.0:9090"?/);
+  assert.doesNotMatch(y, /mihomo:9090/, 'apiUrl 里的容器名不该出现在它自己的配置里');
+
+  const store2 = makeStore({ apiUrl: 'http://host.docker.internal:19090' });
+  assert.match(new Mihomo({ store: store2 }).buildConfig([]), /external-controller: "?0\.0\.0\.0:19090"?/);
+});
+
+test('buildConfig：只有 secret 存在时才写 secret 行', () => {
+  assert.doesNotMatch(new Mihomo({ store: makeStore({ secret: '' }) }).buildConfig([]), /^secret:/m);
+  assert.match(new Mihomo({ store: makeStore({ secret: 's3cret' }) }).buildConfig([]), /^secret: s3cret$/m);
+});
+
 test('buildConfig：只带 provider 时不生成 listeners', () => {
   const store = makeStore();
   const m = new Mihomo({ store, log: { info() {}, warn() {} } });
