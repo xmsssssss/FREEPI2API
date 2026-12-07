@@ -121,6 +121,17 @@ export const ERROR_PLAYBOOK = {
   },
   guest_allowance: { level: 'warn', title: '游客试用用尽', cause: '该号是游客身份，试用额度用完。', fix: ['用正式 GitHub 账号重新连接'] },
   consent_required: { level: 'info', title: '需要重新接受同意书', cause: '上游 consent_version 更新。', fix: ['代理会自动重提；仍失败就调 settings.consentVersion'] },
+  account_review: {
+    level: 'error',
+    title: '账号被上游拉去审查（403 account under review）',
+    cause: 'freepi 把某个号标记成 under review，该号的一切 chat 都回 403。这是账号级问题，跟模型、参数、对话内容都无关。',
+    fix: [
+      '代理会自动把该号停用（enabled=false，disabledReason=账号被上游拉去审查），并从亲和表里摘掉对应绑定',
+      '后台「账号池」里筛 disabled 的号，人工去 freepi.ai 看该号是否要申诉/重连',
+      '批量导入的号如果成片被审查，先降低单号使用密度（同一号连续请求太多容易被盯）',
+      '确认号还能用后手动重新启用，或者重新跑一次登录拿新 token',
+    ],
+  },
   queue_wait: { level: 'warn', title: '上游限流（429）', cause: '上游排队/限流。', fix: ['按 retry-after 退避', '增加账号'] },
 
   // 模型

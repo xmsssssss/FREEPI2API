@@ -175,7 +175,7 @@
 
 ## 错误码手册（节选）
 
-完整列表在 `GET /api/ai/playbook`（39 条），每个码都是 `{ level, title, cause, fix[] }`。
+完整列表在 `GET /api/ai/playbook`（40 条），每个码都是 `{ level, title, cause, fix[] }`。
 
 | code | 一句话 |
 |---|---|
@@ -192,6 +192,7 @@
 | `key_concurrency_exceeded` | 该 key 的 `maxConcurrency` 已占满 |
 | `queue_full` | 排队来不及，立刻 429 + `retry-after`（不是故障） |
 | `conversation_owner_conflict` | 同一条对话被拆到了不同账号（409）。上游用 200 + 一段英文占位表达，usage 全零；代理已撤销亲和并换号，试遍仍不行才回 409 |
+| `account_review` | 某号被上游拉去人工审查（403 `this account is under review`）。账号级问题：代理立即停用该号、清掉它的亲和绑定并换号重试，不影响其它号 |
 | `server` / `http_502` / `timeout` | 上游 5xx 或超时 |
 | `upstream_unavailable` | 连 freepi 都打不通 |
 

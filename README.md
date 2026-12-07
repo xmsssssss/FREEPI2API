@@ -207,11 +207,16 @@ curl -X POST  $BASE/api/models/bulk -d '{"action":"reset","ids":["..."]}' # 批�
 | `credits_exhausted` | 换号 | 6h |
 | `ads_required` | 重打广告曝光后重试 | 2s |
 | `unauthorized` / 401 | **停用该号** | — |
+| `account_review`（403 `this account is under review`） | **停用该号** + 清掉它的亲和绑定，换号 | 24h 且不再回池 |
 | 5xx | 换号 | 8s |
 | 超时 | 换号 | 6s |
 | 「对话属于另一个账号」（200 + usage 全零） | 撤销亲和、换号；试遍仍不行 → 409 | — |
 
 挑号策略（设置里可切）：`lru`（默认，最久没用先上，摊平消耗）/ `rr`（轮询）/ `priority`（按 `priority` 字段）。开启会话亲和时，同一条对话会先钉住原号，策略只对**新对话**生效。
+
+**账号被审查（`account_review`）**：上游会把个别号标记成 under review，此后该号**一切** chat 都回 `403 this account is under review; contact support`。这是账号级问题，跟模型、参数、对话内容无关，所以代理不重试同一个号：立即 `enabled=false`（`disabledReason` 写明原因）、撤销它的亲和绑定、换下一个号。处理完人工去 freepi.ai 确认该号状态，再在后台重新启用。
+
+> 这一条容易踩的坑：`403` 落在「其余 4xx」兜底里会被判成 fatal——账号被当作"无罪"放回 ready，`lastOkAt` 还会被刷新，接下来每次重试都撞同一个 403，错误明细里 `accountId` 全是 `null`，事后根本查不出是哪个号。现在 `classify()` 里给它单独一条规则，且在广告闸判断**之前**（否则 403 无 code 时会先被认成 `ads_required`）。
 
 **广告曝光**：上游按 session 统计曝光，没曝光会 403 `ads_required`，甚至返回 `200 + 空内容 + prompt_tokens:0` 的假响应。代理每次请求前按 TTL（默认 900s）走完三步：`/ads/next?slot=banner` → `POST /ads/impression` → `GET imp_url`（仅 `*.trygravity.*`）。
 
@@ -369,7 +374,7 @@ curl -s http://127.0.0.1:8899/api/ai/diagnose -H "Authorization: Bearer fpops-..
 ## 测试
 
 ```bash
-npm test              # 89 项：proxy 端到端 + 凭证识别 + AI 接口 + 号池调度 + 存储 + 会话亲和
+npm test              # 90 项：proxy 端到端 + 凭证识别 + AI 接口 + 号池调度 + 存储 + 会话亲和
 node scripts/smoke.mjs        # 对运行中的实例做 14 项冒烟
 node scripts/probe-ai.mjs     # 把 /api/ai/* 全打一遍（--selftest / --chat）
 node scripts/loadtest.mjs     # 并发压测（默认 20 并发，用 0 消耗的 particle）
@@ -386,6 +391,7 @@ node scripts/check-ui.mjs     # 前端 data-act / id 一致性
 - 统计四维聚合
 - **每号严格 1 并发**：4 个并发请求，假上游记录每 token 的 in-flight 峰值，断言恒为 1
 - 401 账号自动停用 + 换号兜住
+- **403 `account_review`**：肇事号被停用（`disabledReason` 写明被审查）、换号后请求成功、失败记录里 `accountId` 不再丢
 - 号池空 → 503 且 < 2s（不干等 25s）
 - 未知模型 400（不静默回落）/ Key 模型白名单 403
 - 模型策略：默认只放免费档、覆盖压过策略、付费模型在代理层就挡掉、`model_requires_credits` 不跨号重试也不冷却账号

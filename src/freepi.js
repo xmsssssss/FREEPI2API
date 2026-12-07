@@ -385,6 +385,19 @@ export class Freepi {
       return { ...base, fatal: true, retryable: false, cooldownMs: 0, status: 400, reason: '上下文超过模型上限' };
     }
 
+    // 账号被上游拉去审查：账号级问题，不是请求级。必须把这个号摘出池子，
+    // 否则会被当作"无罪"放回 ready，客户端每次重试都撞同一个 403。
+    // 放在广告闸之前：403 但文案明确说 under review 时，别误判成广告曝光不足。
+    if (code === 'account_review' || code === 'account_under_review' || /account is under review/i.test(err.message || '')) {
+      return {
+        ...base,
+        cooldownMs: cd.account_review || 24 * 3600 * 1000,
+        limit: 'account_review',
+        disable: true,
+        reason: '账号被上游拉去审查（account under review），需人工处理后重新启用',
+      };
+    }
+
     // 广告闸：只有明确是 ads 相关，或者 403 没有更具体的 code 时才算
     if (code === 'ads_required' || code === 'ads_paused' || (status === 403 && !code)) {
       return { ...base, cooldownMs: cd.ads_required || 2000, warm: true, limit: 'ads_required', reason: '广告曝光不足，重新打曝光后重试' };

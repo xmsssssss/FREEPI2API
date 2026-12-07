@@ -304,6 +304,9 @@ export function buildOpenAI(ctx) {
     res.on('close', onClose);
 
     let lastError = null;
+    // 最后一次真正打到上游的账号——失败记录要能指认是谁，否则 403/409 这类
+    // 账号级问题在明细里全是 accountId:null，事后无法定位该摘哪个号
+    let lastAccount = null;
 
     for (let attempt = 0; attempt < attempts; attempt++) {
       let lease;
@@ -364,6 +367,7 @@ export function buildOpenAI(ctx) {
       }
 
       const account = lease.account;
+      lastAccount = account;
       tried.add(account.id);
       const t0 = now();
       let leaseReleased = false;
@@ -422,7 +426,8 @@ export function buildOpenAI(ctx) {
             cooldownMs: cls.cooldownMs,
             attempt: attempt + 1,
           });
-          if (cls.disable) continue;
+          // 号被停用（token 失效 / 被封审）后不能再钉着它，否则这条对话永远打在一个死号上
+          if (cls.disable && convKey) affinity.dropFor(convKey, account.id);
           continue;
         }
 
@@ -660,7 +665,7 @@ export function buildOpenAI(ctx) {
     record({
       ok: false,
       model: resolved.id,
-      account: null,
+      account: lastAccount,
       key,
       usage: { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 },
       ms: now() - startedAt,

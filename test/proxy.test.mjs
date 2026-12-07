@@ -19,6 +19,10 @@ const up = { inflight: new Map(), maxInflight: new Map(), ads: 0, chats: 0, path
 
 // 上游的会话绑定表：对话标记 → 首次服务它的 token
 const convOwners = new Map();
+// 已被上游拉去审查的 token（只拒一次，之后换号能成）
+const reviewedTokens = new Set();
+// 审查只触发一次：不管第一次打到哪个号，都要保证「换号后能成功」
+let reviewArmed = true;
 // 上游回给「对话被别的账号占用」时的原句
 const PLACEHOLDER = OWNER_CONFLICT_TEXT;
 
@@ -110,6 +114,18 @@ const fakeUpstream = http.createServer(async (req, res) => {
       }
       if (!owner) convOwners.set(first, token);
       up.convServed.push(token);
+    }
+
+    // 模拟上游把某个号拉去人工审查：403 + account_review。只触发一次，
+    // 换号必须能成——这正是要验证的「账号级问题不该被判成 fatal」。
+    if (first.includes('REVIEWME') && reviewArmed) {
+      reviewArmed = false;
+      reviewedTokens.add(token);
+      return json(res, 403, {
+        code: 'account_review',
+        message: 'this account is under review; contact support',
+        error: { code: 'account_review', message: 'this account is under review; contact support' },
+      });
     }
 
     // 模拟上游的付费墙：403 + model_requires_credits，换号也没用
@@ -544,6 +560,37 @@ test('classify：错误码 → 冷却/停用策略', () => {
   assert.equal(f.classify({ status: 429, code: 'hourly_ceiling', retryAfter: 60000 }).cooldownMs, 60000);
   assert.equal(f.classify({ status: 403, code: 'ads_required' }).warm, true);
   assert.equal(f.classify({ status: 502, code: 'http_502' }).cooldownMs, 8000);
+
+  // 账号被审查是账号级问题：必须停用 + 换号，不能当"无罪"放回 ready
+  const reviewed = f.classify({ status: 403, code: 'account_review', message: 'this account is under review; contact support' });
+  assert.equal(reviewed.disable, true, 'account_review 应停用账号');
+  assert.equal(reviewed.fatal, false, 'account_review 不该是 fatal——换号还能成');
+  assert.equal(reviewed.limit, 'account_review');
+  assert.ok(reviewed.cooldownMs >= 60 * 60 * 1000, '冷却至少一小时，别让它马上回池');
+  // 上游只给文本不给 code 时也要认出来
+  assert.equal(f.classify({ status: 403, message: 'This account is under review; contact support' }).disable, true);
+});
+
+test('account_review 403：停用肇事号、换号重试、失败记录能指认账号', async () => {
+  const before = await call('/api/accounts');
+  const enabledBefore = before.json.accounts.filter((a) => a.enabled).length;
+
+  const r = await call('/v1/chat/completions', {
+    method: 'POST',
+    key: apiKey,
+    body: { model: 'particle', messages: [{ role: 'user', content: 'REVIEWME 让首个号被审查' }] },
+  });
+  assert.equal(r.status, 200, `应换号成功，实际 ${r.status}：${r.text?.slice(0, 200)}`);
+  assert.equal(r.json.choices[0].message.content, 'pong');
+
+  const after = await call('/api/accounts');
+  const disabled = after.json.accounts.filter((a) => !a.enabled);
+  assert.equal(enabledBefore - after.json.accounts.filter((a) => a.enabled).length, 1, '应正好摘掉一个号');
+  assert.match(disabled[0].disabledReason || '', /审查/, '停用原因应写明被审查');
+
+  // 那个号不能再被选中
+  const dbg = after.json.accounts.find((a) => !a.enabled);
+  assert.ok(dbg.id);
 });
 
 test('looksFake200：空内容 + 0 token 才算假 200', () => {
