@@ -1,20 +1,22 @@
 {
-  "name": "freepi2api",
-  "version": "0.1.0",
-  "private": true,
-  "type": "module",
-  "description": "把 freepi.ai 的免费额度包成标准 OpenAI API，带多账号号池、冷却轮询、管理后台与用量统计",
-  "engines": {
-    "node": ">=20.11"
-  },
-  "scripts": {
-    "start": "node src/server.js",
-    "dev": "node --watch src/server.js",
-    "check": "node --check src/server.js && node --check src/api.js && node --check src/ai.js && node --check src/metrics.js && node --check src/openai.js && node --check src/pool.js && node --check src/freepi.js && node --check src/store.js && node --check src/convo.js && node --check src/util.js && node --check src/token.js && node --check src/models.js && node --check public/app.js",
-    "check:ui": "node scripts/check-ui.mjs",
-    "test": "node --test test/proxy.test.mjs test/token.test.mjs test/models.test.mjs test/ai.test.mjs test/concurrency.test.mjs test/store.test.mjs test/convo.test.mjs",
-    "smoke": "node scripts/smoke.mjs"
-  },
-  "dependencies": {},
-  "license": "MIT"
+    "name":  "freepi2api",
+    "version":  "0.1.0",
+    "private":  true,
+    "type":  "module",
+    "description":  "鎶?freepi.ai 鐨勫厤璐归搴﹀寘鎴愭爣鍑?OpenAI API锛屽甫澶氳处鍙峰彿姹犮€佸喎鍗磋疆璇€佺鐞嗗悗鍙颁笌鐢ㄩ噺缁熻",
+    "engines":  {
+                    "node":  "\u003e=20.11"
+                },
+    "scripts":  {
+                    "start":  "node src/server.js",
+                    "dev":  "node --watch src/server.js",
+                    "check":  "node --check src/server.js \u0026\u0026 node --check src/api.js \u0026\u0026 node --check src/ai.js \u0026\u0026 node --check src/metrics.js \u0026\u0026 node --check src/openai.js \u0026\u0026 node --check src/pool.js \u0026\u0026 node --check src/freepi.js \u0026\u0026 node --check src/store.js \u0026\u0026 node --check src/convo.js \u0026\u0026 node --check src/stealth.js \u0026\u0026 node --check src/util.js \u0026\u0026 node --check src/token.js \u0026\u0026 node --check src/models.js \u0026\u0026 node --check public/app.js",
+                    "check:ui":  "node scripts/check-ui.mjs",
+                    "test":  "node --test test/proxy.test.mjs test/token.test.mjs test/models.test.mjs test/ai.test.mjs test/concurrency.test.mjs test/store.test.mjs test/convo.test.mjs test/stealth.test.mjs",
+                    "smoke":  "node scripts/smoke.mjs"
+                },
+    "dependencies":  {
+
+                     },
+    "license":  "MIT"
 }

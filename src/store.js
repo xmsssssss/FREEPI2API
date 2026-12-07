@@ -32,11 +32,14 @@ const DEFAULT_SETTINGS = {
   affinityMax: 5000, // 亲和表上限（LRU）
   maxAttempts: 3,
   captureStreamUsage: true,
-  // 会话亲和：同一条对话固定走同一个账号。上游把对话绑定到首次服务它的账号，
-  // 跨账号续聊会返回 200 + 一句占位（usage 全零）。关掉就退回逐轮换号。
-  conversationAffinity: true,
-  affinityTtlMin: 120, // 对话多久没动静就忘掉亲和
-  affinityMax: 5000, // 最多记多少条对话
+  // 拟人化：让号池在上游眼里不像同一个程序。详见 src/stealth.js。
+  stealth: {
+    enabled: true,
+    cooldownJitter: 0.3, // 冷却时间上下浮动 30%
+    adsTtlJitter: 0.25, // 广告曝光 TTL 上下浮动 25%
+    dailyRequestCap: 40, // 单号每天最多 40 次（0 = 不限）
+    requestGapMs: 0, // 同号最短间隔，0 = 不限（号少时开了会明显降吞吐）
+  },
   sessionTtlHours: 72 * 7,
   statsDays: 90,
   requestRetention: 500,

@@ -1,5 +1,6 @@
 // free-pi 上游客户端。协议依据：free-pi-cli@0.6.30 反解（见 MATERIALS.md 第 1 节）。
 import { maskToken, now, sleep } from './util.js';
+import { personaFor, jitter, randBetween, DEFAULTS as STEALTH_DEFAULTS } from './stealth.js';
 
 const IMP_HOST_OK = /(^|\.)trygravity\.(ai|com)$/;
 
@@ -248,7 +249,11 @@ export class Freepi {
 
   // ── 广告曝光（不曝光会被 403 ads_required 停掉免费额度）────
   async ensureAds(account, { force = false } = {}) {
-    const ttl = Math.max(60, this.store.settings.adImpressionTtlSec || 900) * 1000;
+    const base = Math.max(60, this.store.settings.adImpressionTtlSec || 900) * 1000;
+    const st = this.stealthOpts();
+    // TTL 按号自己的节奏浮动。整齐地每 900s 打一次曝光，等于给上游一条
+    // 完全对齐的心跳线——95 个号还都对齐，一眼就是同一个调度器。
+    const ttl = st.enabled ? jitter(base, st.adsTtlJitter) : base;
     if (!force && account.adsAt && now() - account.adsAt < ttl) return true;
     const ok = await this.warmAds(account);
     if (ok) {
@@ -268,7 +273,9 @@ export class Freepi {
       }
       const impFired = await this.fireImpUrl(ad.imp_url);
       await this.postImpression(account, ad, impFired);
-      await sleep(350); // impression 异步入库有延迟，等一小会再发 chat
+      // 固定 350ms 再发 chat 也是规律：让它在一个区间里随机
+      const st = this.stealthOpts();
+      await sleep(st.enabled ? randBetween(220, 900) : 350);
       return true;
     } catch (e) {
       this.log.warn('广告曝光失败', { account: account.label, err: e.message });
@@ -277,11 +284,14 @@ export class Freepi {
   }
 
   async adsNext(account, slot = 'banner') {
+    // 每个号一套固定的 os/arch 人格。容器里 process.platform 恒为 linux，
+    // 95 个号全报 linux/x64 —— 这本身就是"同一台机器在跑"的明牌。
+    const p = this.clientShape(account);
     const res = await this.authed(account, `/ads/next?slot=${encodeURIComponent(slot)}`, {
       method: 'GET',
       headers: {
-        'x-client-os': process.platform,
-        'x-client-arch': process.arch,
+        'x-client-os': p.os,
+        'x-client-arch': p.arch,
         'x-ad-layout': '2',
         'x-client-timezone': this.store.settings.timezone || 'Asia/Shanghai',
         'x-client-locale': this.store.settings.locale || 'zh-CN',
@@ -323,6 +333,17 @@ export class Freepi {
       { method: 'POST', body: JSON.stringify(payload), signal: sig },
       { raw: true },
     );
+  }
+
+  // ── 拟人化 ──────────────────────────────────────────────
+  stealthOpts() {
+    return { ...STEALTH_DEFAULTS, ...(this.store.settings.stealth || {}) };
+  }
+
+  // 这个号「看起来像」什么机器。同一个 accountId 永远同一套，重启不变。
+  clientShape(account) {
+    if (!this.stealthOpts().enabled) return { os: process.platform, arch: process.arch };
+    return personaFor(account?.id);
   }
 
   // ── 底层请求 ────────────────────────────────────────────

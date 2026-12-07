@@ -18,6 +18,7 @@ import {
 } from './util.js';
 import { classifyCredential, splitCandidates } from './token.js';
 import { annotate, MODEL_POLICIES, normalizePolicy } from './models.js';
+import { DEFAULTS as STEALTH_DEFAULTS } from './stealth.js';
 
 const COOKIE = 'fp2a_session';
 
@@ -42,6 +43,8 @@ function sanitizeAccount(a) {
     failCount: a.failCount || 0,
     cooldownUntil: a.cooldownUntil || 0,
     disabledReason: a.disabledReason || '',
+    dayKey: a.dayKey || null,
+    dayCount: a.dayCount || 0,
     me: a.me || null,
     lastMeAt: a.lastMeAt || 0,
     source: a.source || 'device',
@@ -90,6 +93,7 @@ export function buildAdminApi(ctx) {
       statsDays: s.statsDays,
       requestRetention: s.requestRetention,
       cooldown: s.cooldown,
+      stealth: { ...STEALTH_DEFAULTS, ...(s.stealth || {}) },
       timezone: s.timezone || 'Asia/Shanghai',
       locale: s.locale || 'zh-CN',
     };
@@ -789,6 +793,24 @@ export function buildAdminApi(ctx) {
             s.cooldown[ck] = Number(cv);
             touched.push(`cooldown.${ck}`);
           }
+        }
+        continue;
+      }
+      if (k === 'stealth' && v && typeof v === 'object') {
+        const cur = (s.stealth = s.stealth || {});
+        for (const [sk, sv] of Object.entries(v)) {
+          if (!(sk in STEALTH_DEFAULTS)) continue;
+          if (sk === 'enabled') {
+            cur.enabled = Boolean(sv);
+            touched.push('stealth.enabled');
+            continue;
+          }
+          if (typeof STEALTH_DEFAULTS[sk] !== 'number') continue;
+          const n = Number(sv);
+          if (!Number.isFinite(n) || n < 0) continue;
+          // 两个 jitter 是比例，上限 1（浮动到 ±100%）
+          cur[sk] = sk.endsWith('Jitter') ? Math.min(1, n) : Math.max(0, Math.round(n));
+          touched.push(`stealth.${sk}`);
         }
         continue;
       }

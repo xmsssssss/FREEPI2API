@@ -484,6 +484,29 @@ test('设置可改，且冷却时间生效到号池状态', async () => {
   assert.equal(r.json.settings.maxAttempts, 2);
 });
 
+// ── 拟人化设置 ────────────────────────────────────────────
+test('stealth 设置：默认开启、可调、越界值会被钳', async () => {
+  const g = await call('/api/settings');
+  assert.equal(g.json.settings.stealth.enabled, true, '拟人化默认开着');
+  assert.equal(g.json.settings.stealth.dailyRequestCap, 40);
+  assert.ok(g.json.settings.stealth.cooldownJitter > 0);
+
+  const p = await call('/api/settings', { method: 'PATCH', body: { stealth: { dailyRequestCap: 3, cooldownJitter: 0.5 } } });
+  assert.equal(p.status, 200);
+  assert.equal(p.json.settings.stealth.dailyRequestCap, 3);
+  assert.equal(p.json.settings.stealth.cooldownJitter, 0.5);
+
+  // 比例不能超过 1，未知字段被忽略
+  const q = await call('/api/settings', { method: 'PATCH', body: { stealth: { cooldownJitter: 9, bogusField: 1 } } });
+  assert.equal(q.json.settings.stealth.cooldownJitter, 1);
+  assert.equal('bogusField' in q.json.settings.stealth, false);
+
+  const off = await call('/api/settings', { method: 'PATCH', body: { stealth: { enabled: false } } });
+  assert.equal(off.json.settings.stealth.enabled, false);
+
+  await call('/api/settings', { method: 'PATCH', body: { stealth: { enabled: true, dailyRequestCap: 40, cooldownJitter: 0.3 } } });
+});
+
 // ── 会话亲和（上游按对话绑账号）──────────────────────────
 test('会话亲和：同一条对话的第二轮仍落在同一个账号', async () => {
   const marker = 'CONVBIND 同一条对话';

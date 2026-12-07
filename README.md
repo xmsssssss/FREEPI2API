@@ -146,6 +146,7 @@ freepi2api/
 │  ├─ freepi.js   上游客户端：connect/device flow、/me、chat、ads 三步、session reset、错误分类
 │  ├─ token.js    凭证识别：JWT/cookie 分类、过期与 lifespan 判定、粘贴文本拆分
 │  ├─ convo.js    会话亲和：对话指纹、占位识别、TTL/LRU 表、落盘恢复
+│  ├─ stealth.js  拟人化：账号人格、冷却/曝光抖动、单号日上限
 │  ├─ store.js    JSON 持久化（原子写、防抖刷盘）、统计聚合、审计
 │  └─ util.js     路由、cookie、scrypt、日志、SSE 辅助
 ├─ public/        管理后台（index.html / app.js / styles.css）
@@ -161,7 +162,7 @@ freepi2api/
 │  ├─ probe-conv-hop.mjs 一条多轮对话穿过号池，看第几轮会撞「属于另一个账号」
 │  ├─ probe-affinity-spread.mjs 多条不同对话并发进池，验证摊开与亲和命中
 │  └─ check-ui.mjs 前端 action/id 一致性自检
-├─ test/          node:test：假上游+并发断言（proxy）、凭证识别（token）、AI 接口（ai）、号池调度（concurrency）、存储（store）、会话亲和（convo）
+├─ test/          node:test：假上游+并发断言（proxy）、凭证识别（token）、AI 接口（ai）、号池调度（concurrency）、存储（store）、会话亲和（convo）、拟人化（stealth）
 ├─ Dockerfile / docker-compose.yml 单副本部署（号池是内存态，不能多副本）
 ├─ data/store.json 运行时数据（600 权限，已在 .gitignore）
 ├─ data/requests.jsonl 请求明细（append-only，可随时删，不影响统计）
@@ -219,6 +220,32 @@ curl -X POST  $BASE/api/models/bulk -d '{"action":"reset","ids":["..."]}' # 批�
 > 这一条容易踩的坑：`403` 落在「其余 4xx」兜底里会被判成 fatal——账号被当作"无罪"放回 ready，`lastOkAt` 还会被刷新，接下来每次重试都撞同一个 403，错误明细里 `accountId` 全是 `null`，事后根本查不出是哪个号。现在 `classify()` 里给它单独一条规则，且在广告闸判断**之前**（否则 403 无 code 时会先被认成 `ads_required`）。
 
 **广告曝光**：上游按 session 统计曝光，没曝光会 403 `ads_required`，甚至返回 `200 + 空内容 + prompt_tokens:0` 的假响应。代理每次请求前按 TTL（默认 900s）走完三步：`/ads/next?slot=banner` → `POST /ads/impression` → `GET imp_url`（仅 `*.trygravity.*`）。
+
+---
+
+## 拟人化（别让上游把整个号池认成一个程序）
+
+号池能被识别，靠的不是"你用了多少"，而是**一堆号看起来像同一个东西**。上游手里至少有两类信号：
+
+| 信号 | 例子 | 代理能做什么 |
+|---|---|---|
+| 「你是谁」 | 出口 IP、`x-client-os` / `x-client-arch`、时区 | 只做得到头，IP 只能靠代理池 |
+| 「像不像程序」 | 冷却节奏、单号密度、曝光间隔 | 全部能做，见下 |
+
+`src/stealth.js` 里落了四项，默认全开，后台「设置 → 拟人化」可调：
+
+| 手段 | 做法 | 为什么 |
+|---|---|---|
+| **机器人格** | 每个账号按 `accountId` 哈希固定一套 `os/arch`：55% Windows、25% Apple Silicon、13% Intel Mac、7% Linux | 容器里 `process.platform` 恒为 `linux`，95 个号全报 `linux/x64` 就是"同一台机器"的明牌。人格确定性生成，重启不漂——人格漂移本身也是异常信号 |
+| **单号日上限** | `dailyRequestCap` 默认 40 次/号/天，超了当"今天不可用"，按本地日切窗口 | 现场数据：95 个号里，一个号一天 24 次请求、82 万 prompt token，另 20 个号各 1 次。这种长尾是"非个人用量"的最强特征 |
+| **冷却抖动** | `cooldownJitter` 默认 0.3，每次冷却在 ±30% 内随机（下限 40ms） | 精确的 1.5s / 2s / 8s 退避，每个号还都一样，等于把调度器指纹写在脸上 |
+| **曝光间隔抖动** | `adsTtlJitter` 默认 0.25，TTL 在 900s±25% 内浮动 | 整齐地每 900s 打一次广告曝光，95 个号全对齐，就是一条心跳线 |
+
+还有一个 `requestGapMs`（同号最短间隔），默认 **0 = 关闭**：号少时会明显降吞吐，号多（50+）才有意义。
+
+**必须说清楚边界**：这些只降低"被看出来"的概率，**不改变你违反上游规则这件事**。最大的漏洞是出口 IP——95 个号走一个 IP，上面这些做得再像，上游按 IP 聚类一次就全露了。真要压住，只有两条路：每号独立出口（代理池按号绑定），或者别把单个人不可能达到的量堆上去。代码优化不了这一点。
+
+代码层面还有个反直觉的原则：**分散必须自洽**。美国 IP 配 `ja-JP`、`win32` 配 `arm64`，比整齐划一更容易被揪出来。所以 `locale` / `timezone` 一律跟随全局设置，只分散跟出口 IP 无关的维度。
 
 ---
 
@@ -374,7 +401,7 @@ curl -s http://127.0.0.1:8899/api/ai/diagnose -H "Authorization: Bearer fpops-..
 ## 测试
 
 ```bash
-npm test              # 91 项：proxy 端到端 + 凭证识别 + AI 接口 + 号池调度 + 存储 + 会话亲和
+npm test              # 108 项：proxy 端到端 + 凭证识别 + AI 接口 + 号池调度 + 存储 + 会话亲和 + 拟人化
 node scripts/smoke.mjs        # 对运行中的实例做 14 项冒烟
 node scripts/probe-ai.mjs     # 把 /api/ai/* 全打一遍（--selftest / --chat）
 node scripts/loadtest.mjs     # 并发压测（默认 20 并发，用 0 消耗的 particle）
@@ -397,8 +424,11 @@ node scripts/check-ui.mjs     # 前端 data-act / id 一致性
 - 未知模型 400（不静默回落）/ Key 模型白名单 403
 - 模型策略：默认只放免费档、覆盖压过策略、付费模型在代理层就挡掉、`model_requires_credits` 不跨号重试也不冷却账号
 - 导出含 JWT、重复导入按指纹去重
-- 设置可改、冷却值生效
+- 设置可改、冷却值生效、`stealth` 默认开启且越界值被钳
 - `classify()` 错误码映射、`looksFake200()` 假 200 识别
+
+`test/stealth.test.mjs` 单独覆盖拟人化：人格确定性/分摊（容器里不该全报 linux）、抖动落在区间且可注入
+随机源、单号日上限按本地日切窗口、冷却抖动开关、同号最短间隔。
 
 `test/ai.test.mjs` 单独覆盖诊断接口：未认证一律 401、aiToken 独立鉴权、chat key 只读（`selftest` 403）、
 预检失败进统计且带 `phase`、按 `x-request-id` 反查、`diagnose` 的 findings/checks、
@@ -562,7 +592,8 @@ LOG_FILE=logs/server.log node src/server.js
 - 假 200 的识别是启发式（`prompt_tokens=0` + 空内容），上游改花样可能需要跟着调。
 - 流式请求一旦回了 200 头就没法换号重试（只能中断），非流式才能安全重试。
 - **`store.json` 的落盘是异步的**：快照里不含请求明细，实测 27KB 时 stringify 0.24ms + 后台异步写 2.5ms，事件循环上只花那 0.24ms。关机走同步 `store.close()`，保证退出前一定在盘上。
-- 路线图：账号分组 / 按时段限流 / Prometheus 指标 / 多用户分权。
+- **拟人化管不了出口 IP**：号池共享一个 IP 时，人格和抖动做得再像，上游按 IP 聚类一次就能把整个池子串起来。每号独立出口只能靠外部代理池（本仓库没有内置）。
+- 路线图：账号分组 / 按时段限流 / Prometheus 指标 / 多用户分权 / 按号绑定出口代理。
 
 ---
 

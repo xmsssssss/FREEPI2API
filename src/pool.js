@@ -8,6 +8,7 @@
 //   3. 排队必须严格 FIFO，且不能有队首阻塞：某个 waiter 的 exclude 集覆盖了
 //      全部账号时，它后面的 waiter 照样要能被服务（历史 bug：这里用 break）。
 import { now } from './util.js';
+import { jitter, localDayKey, DEFAULTS as STEALTH_DEFAULTS } from './stealth.js';
 
 export class NoAccountError extends Error {
   constructor(message = '号池里没有可用账号') {
@@ -63,6 +64,32 @@ export class Pool {
     return Boolean(account.expiresAt && account.expiresAt - 60_000 < now());
   }
 
+  // ── 拟人化 ────────────────────────────────────────────
+  stealth() {
+    return { ...STEALTH_DEFAULTS, ...(this.store.settings.stealth || {}) };
+  }
+
+  // 日键按分钟缓存：available() 每次 acquire 会对每个号调一次，95 个号
+  // 每次都拼一遍日期字符串没必要
+  dayKeyAt(t) {
+    const m = Math.floor(t / 60_000);
+    if (this._dkAt !== m) {
+      this._dk = localDayKey(t);
+      this._dkAt = m;
+    }
+    return this._dk;
+  }
+
+  // 记一次「这个号今天被用了」。窗口按本地日切，跨日自动归零。
+  bumpDay(account, t = now()) {
+    const d = this.dayKeyAt(t);
+    if (account.dayKey !== d) {
+      account.dayKey = d;
+      account.dayCount = 0;
+    }
+    account.dayCount = (account.dayCount || 0) + 1;
+  }
+
   // t 由调用方传进来：200 个号时每次 available() 都调一次 now() 是 200 次 Date.now()
   available(account, exclude, t = now()) {
     if (!account) return false;
@@ -71,6 +98,17 @@ export class Pool {
     if (this.busy.has(account.id)) return false;
     if (this.isExpired(account)) return false;
     if (account.cooldownUntil && account.cooldownUntil > t) return false;
+
+    const st = this.stealth();
+    if (st.enabled) {
+      // 单号日上限：把长尾摊平。95 个号、单号 24 次/天，是上游最容易
+      // 盯上的「非个人用量」特征
+      const cap = Number(st.dailyRequestCap) || 0;
+      if (cap > 0 && account.dayKey === this.dayKeyAt(t) && (account.dayCount || 0) >= cap) return false;
+      // 同号最短间隔：挡住「失败后 1 毫秒内立刻重试」这种程序味
+      const gap = Number(st.requestGapMs) || 0;
+      if (gap > 0 && account.lastUsedAt && t - account.lastUsedAt < gap) return false;
+    }
     return true;
   }
 
@@ -99,6 +137,7 @@ export class Pool {
     this.busy.add(account.id);
     account.lastUsedAt = now();
     account.activeSince = account.lastUsedAt;
+    this.bumpDay(account);
     return this.lease(account);
   }
 
@@ -132,7 +171,12 @@ export class Pool {
             account.enabled = false;
             account.disabledReason = info.reason || '自动停用';
           }
-          if (info.cooldownMs > 0) account.cooldownUntil = now() + info.cooldownMs;
+          if (info.cooldownMs > 0) {
+            // 冷却时间加抖动：固定 1.5s / 2s / 8s 的退避是最好认的机器人指纹，
+            // 每个号节奏都一样等于告诉上游「这是同一个调度器」
+            const st = this.stealth();
+            account.cooldownUntil = now() + (st.enabled ? jitter(info.cooldownMs, st.cooldownJitter) : info.cooldownMs);
+          }
           account.lastLimit = info.limit || info.code || null;
           account.lastError = {
             code: info.code || 'error',
@@ -329,6 +373,8 @@ export class Pool {
       guest: Boolean(a.me?.guest ?? a.guest),
       note: a.note || '',
       priority: a.priority || 0,
+      dayCount: a.dayKey === this.dayKeyAt(t) ? a.dayCount || 0 : 0,
+      os: this.freepi?.clientShape ? this.freepi.clientShape(a).os : null,
       state: this.stateOf(a, t),
     }));
   }

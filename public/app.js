@@ -191,6 +191,7 @@ function viewOverview() {
         <td>${stateChip(a.state)}</td>
         <td class="num">${a.credits != null ? fmtNum(a.credits) : '—'}</td>
         <td class="num">${a.state === 'cooling' ? fmtDur(a.cooldownLeftMs) : '—'}</td>
+        <td class="num">${a.dayCount || 0}</td>
         <td class="mono hint">${esc(a.lastLimit || '')}</td>
         <td class="hint">${fmtAgo(a.lastUsedAt)}</td>
       </tr>`,
@@ -219,7 +220,7 @@ function viewOverview() {
         <div class="spacer"></div><button class="btn sm ghost" data-act="nav" data-view="accounts">管理</button></div>
       <div class="card-body tight table-wrap">
         <table>
-          <thead><tr><th>账号</th><th>状态</th><th class="right">额度</th><th class="right">冷却</th><th>限制</th><th>最近使用</th></tr></thead>
+          <thead><tr><th>账号</th><th>状态</th><th class="right">额度</th><th class="right">冷却</th><th class="right">今日</th><th>限制</th><th>最近使用</th></tr></thead>
           <tbody>${poolRows || `<tr><td colspan="6"><div class="empty">还没有账号，去「账号池」用 GitHub 登录添加</div></td></tr>`}</tbody>
         </table>
       </div>
@@ -285,6 +286,7 @@ function viewAccounts() {
       <td>${stateChip(pool.state)}</td>
       <td class="num">${credits != null ? fmtNum(credits) : '—'}</td>
       <td class="num">${pool.state === 'cooling' ? fmtDur(pool.cooldownLeftMs) : '—'}</td>
+      <td class="num" title="今天这个号被用了多少次（拟人化：单号日上限）">${pool.dayCount || 0}</td>
       <td class="mono hint">${esc(pool.lastLimit || a.lastLimit || '')}</td>
       <td class="hint" title="${esc(a.lastError?.message || '')}">${esc((a.lastError?.message || '').slice(0, 42))}</td>
       <td class="hint nowrap">${fmtAgo(a.lastUsedAt)}</td>
@@ -314,10 +316,10 @@ function viewAccounts() {
       <table>
         <thead><tr>
           <th style="width:28px"><input type="checkbox" data-act="check-all" /></th>
-          <th>账号</th><th>状态</th><th class="right">今日额度</th><th class="right">冷却</th><th>限制</th>
+          <th>账号</th><th>状态</th><th class="right">今日额度</th><th class="right">冷却</th><th class="right">今日次数</th><th>限制</th>
           <th>最近错误</th><th>最近使用</th><th>Token 到期</th><th>操作</th>
         </tr></thead>
-        <tbody>${rows || `<tr><td colspan="10"><div class="empty">空号池。点右上「＋ 浏览器连接」（浏览器里已登录 freepi.ai 就一步）或「GitHub 设备码」。</div></td></tr>`}</tbody>
+        <tbody>${rows || `<tr><td colspan="11"><div class="empty">空号池。点右上「＋ 浏览器连接」（浏览器里已登录 freepi.ai 就一步）或「GitHub 设备码」。</div></td></tr>`}</tbody>
       </table>
     </div>
     <div class="card-body" style="border-top:1px solid var(--line-soft)">
@@ -561,6 +563,7 @@ function viewSettings() {
   const s = state.settings;
   if (!s) return `<div class="empty">加载中…</div>`;
   const cd = s.cooldown || {};
+  const st = s.stealth || {};
   const cdFields = [
     ['concurrent', '单并发 (429 concurrent)'],
     ['concurrent_session', '会话坑占满'],
@@ -621,6 +624,22 @@ function viewSettings() {
           <option value="0" ${!s.allowUnknownModels ? 'selected' : ''}>拒绝 404</option>
         </select>
       </label>
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="card-head"><h2>拟人化</h2><span class="sub">别让上游把整个号池认成一个程序</span></div>
+    <div class="card-body field-grid">
+      <label class="field">总开关
+        <select id="s-stealthEnabled">
+          <option value="1" ${st.enabled !== false ? 'selected' : ''}>开启（推荐）</option>
+          <option value="0" ${st.enabled === false ? 'selected' : ''}>关闭</option>
+        </select>
+      </label>
+      <label class="field">单号日上限<span class="hint">每号每天最多几次；0 = 不限。把长尾摊平，别让个别号吃掉全部流量</span><input type="number" id="s-stealthDailyRequestCap" min="0" value="${st.dailyRequestCap ?? 40}" /></label>
+      <label class="field">冷却抖动<span class="hint">每次冷却上下浮动的比例（0~1）。固定 1.5s/2s/8s 是最容易认的机器人指纹</span><input type="number" step="0.05" min="0" max="1" id="s-stealthCooldownJitter" value="${st.cooldownJitter ?? 0.3}" /></label>
+      <label class="field">曝光 TTL 抖动<span class="hint">广告曝光间隔的浮动比例（0~1）</span><input type="number" step="0.05" min="0" max="1" id="s-stealthAdsTtlJitter" value="${st.adsTtlJitter ?? 0.25}" /></label>
+      <label class="field">同号最短间隔 (ms)<span class="hint">0 = 不限。号少时会明显降吞吐，号多时才有意义</span><input type="number" id="s-stealthRequestGapMs" min="0" value="${st.requestGapMs ?? 0}" /></label>
     </div>
   </div>
 
@@ -954,6 +973,15 @@ async function submitSettings() {
     requestRetention: num('s-requestRetention'),
     captureStreamUsage: $('#s-captureStreamUsage').value === '1',
     allowUnknownModels: $('#s-allowUnknownModels').value === '1',
+    conversationAffinity: $('#s-conversationAffinity').value === '1',
+    affinityTtlMin: num('s-affinityTtlMin'),
+    stealth: {
+      enabled: $('#s-stealthEnabled').value === '1',
+      dailyRequestCap: num('s-stealthDailyRequestCap'),
+      cooldownJitter: Number($('#s-stealthCooldownJitter').value || 0),
+      adsTtlJitter: Number($('#s-stealthAdsTtlJitter').value || 0),
+      requestGapMs: num('s-stealthRequestGapMs'),
+    },
     cooldown: {},
   };
   for (const el of $$('[id^="cd-"]')) body.cooldown[el.id.slice(3)] = Number(el.value || 0);
