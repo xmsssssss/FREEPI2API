@@ -616,7 +616,7 @@ export function buildAiApi(ctx) {
         steps.push({ step: name, ok: true, ms: now() - at, critical, detail });
         return detail;
       } catch (e) {
-        steps.push({ step: name, ok: false, ms: now() - at, critical, error: { code: e.code || 'error', message: String(e.message || e).slice(0, 400) } });
+        steps.push({ step: name, ok: false, ms: now() - at, critical, error: { code: e.code || 'error', message: String(e.message || e).slice(0, 400), account: e.account || null } });
         return null;
       }
     };
@@ -687,8 +687,10 @@ export function buildAiApi(ctx) {
           if (!up.ok) {
             const err = await freepi.toError(up, 'selftest');
             const cls = freepi.classify(err);
-            release({ ok: false, cooldownMs: cls.cooldownMs, code: cls.code, reason: cls.reason, limit: cls.limit });
-            throw Object.assign(new Error(`${cls.code}: ${err.message}`), { code: cls.code, status: cls.status });
+            // 探出来的账号级故障要真的落在这个号上：disable 交给 pool 处理，
+            // 否则 selftest 探出「账号被审查」却把它完好放回池子，白探一次
+            release({ ok: false, cooldownMs: cls.cooldownMs, code: cls.code, reason: cls.reason, limit: cls.limit, disable: cls.disable });
+            throw Object.assign(new Error(`${cls.code}: ${err.message}`), { code: cls.code, status: cls.status, account: account.label });
           }
           if (wantStream) {
             let text = '';

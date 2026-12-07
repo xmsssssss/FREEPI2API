@@ -116,6 +116,16 @@ const fakeUpstream = http.createServer(async (req, res) => {
       up.convServed.push(token);
     }
 
+    // 模拟一个被永久审查的号：/me 正常，只有 chat 403。
+    // 真实的 account_review 就是这个形状——只看 /me 会误判成"号是好的"。
+    if (token.startsWith('rev-')) {
+      return json(res, 403, {
+        code: 'account_review',
+        message: 'this account is under review; contact support',
+        error: { code: 'account_review', message: 'this account is under review; contact support' },
+      });
+    }
+
     // 模拟上游把某个号拉去人工审查：403 + account_review。只触发一次，
     // 换号必须能成——这正是要验证的「账号级问题不该被判成 fatal」。
     if (first.includes('REVIEWME') && reviewArmed) {
@@ -591,6 +601,34 @@ test('account_review 403：停用肇事号、换号重试、失败记录能指�
   // 那个号不能再被选中
   const dbg = after.json.accounts.find((a) => !a.enabled);
   assert.ok(dbg.id);
+});
+
+test('单号测试 ?chat=1 能探出「/me 正常但 chat 403」的审查号', async () => {
+  const REV = 'rev-token-9-0123456789abcdef0123456789';
+  const imp = await call('/api/accounts/import', { method: 'POST', body: { payload: [REV] } });
+  assert.equal(imp.status, 200);
+  const acc = (await call('/api/accounts')).json.accounts.find((a) => a.masked.includes('rev-tok'));
+  assert.ok(acc, '审查号应导入成功');
+  assert.equal(acc.enabled, true);
+
+  // 只测 /me：上游照常 200 —— 这就是为什么光看 /me 会漏判
+  const meOnly = await call(`/api/accounts/${acc.id}/test`, { method: 'POST' });
+  assert.equal(meOnly.status, 200);
+  assert.equal(meOnly.json.ok, true, '/me 本身是通过的');
+  assert.equal(meOnly.json.chat, null);
+
+  // 加 chat=1：必须认出来，并且当场把号停用
+  const full = await call(`/api/accounts/${acc.id}/test?chat=1`, { method: 'POST' });
+  assert.equal(full.status, 200);
+  assert.equal(full.json.ok, false);
+  assert.equal(full.json.chat.ok, false);
+  assert.equal(full.json.chat.code, 'account_review');
+  assert.equal(full.json.disabled, true, '探出审查应立刻停用该号');
+
+  const after = (await call('/api/accounts')).json.accounts.find((a) => a.id === acc.id);
+  assert.equal(after.enabled, false);
+  assert.match(after.disabledReason || '', /审查/);
+  assert.equal(after.lastLimit, 'account_review');
 });
 
 test('looksFake200：空内容 + 0 token 才算假 200', () => {

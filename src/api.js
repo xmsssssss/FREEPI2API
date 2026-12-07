@@ -444,7 +444,14 @@ export function buildAdminApi(ctx) {
     if (!requireAdmin(req, res)) return;
     const acc = store.findAccount(params.id);
     if (!acc) return sendError(res, 404, '账号不存在', 'not_found');
+    const url = new URL(req.url, 'http://x');
+    // ?chat=1 才会真发一次最小 chat。/me 全绿的号也可能被上游风控拦住
+    // （application `account_review` —— 403 只出现在 chat 上），所以只看 /me 会漏判。
+    const withChat = url.searchParams.get('chat') === '1';
+    const model = String(url.searchParams.get('model') || '').trim() || store.settings.defaultModel;
     const t0 = now();
+    const out = { ok: true, ms: 0, me: null, chat: null, disabled: false };
+
     try {
       const me = await freepi.me(acc);
       acc.me = me;
@@ -452,15 +459,69 @@ export function buildAdminApi(ctx) {
       acc.lastOkAt = now();
       acc.guest = Boolean(me?.guest);
       acc.tier = me?.tier || null;
-      store.save();
-      sendJson(res, 200, { ok: true, ms: now() - t0, me });
+      out.me = me;
     } catch (e) {
       const cls = freepi.classify(e);
+      out.ok = false;
+      out.error = { code: cls.code, message: cls.reason || e.message, status: cls.status };
       acc.lastError = { code: cls.code, message: cls.reason || e.message, at: now() };
-      if (cls.disable) acc.enabled = false;
-      store.save();
-      sendJson(res, 200, { ok: false, ms: now() - t0, error: { code: cls.code, message: cls.reason || e.message, status: cls.status } });
+      if (cls.disable) {
+        acc.enabled = false;
+        acc.disabledReason = cls.reason || '自动停用';
+        out.disabled = true;
+      }
     }
+
+    if (withChat && out.ok) {
+      const c0 = now();
+      try {
+        await freepi.ensureAds(acc, { force: true });
+        const up = await freepi.chat(
+          acc,
+          { model, messages: [{ role: 'user', content: 'ping' }], max_tokens: 8, stream: false },
+          {},
+        );
+        if (up.ok) {
+          const json = await up.json().catch(() => null);
+          out.chat = {
+            ok: true,
+            ms: now() - c0,
+            model: json?.model || model,
+            content: String(json?.choices?.[0]?.message?.content || '').slice(0, 120),
+            usage: json?.usage || null,
+          };
+          acc.lastOkAt = now();
+          acc.lastError = null;
+          acc.failCount = 0;
+        } else {
+          const err = await freepi.toError(up, 'account-test');
+          const cls = freepi.classify(err);
+          out.ok = false;
+          out.chat = { ok: false, ms: now() - c0, code: cls.code, message: err.message, status: cls.status };
+          acc.lastError = { code: cls.code, message: (cls.reason || err.message || '').slice(0, 300), at: now() };
+          acc.lastLimit = cls.limit || cls.code || null;
+          if (cls.disable) {
+            acc.enabled = false;
+            acc.disabledReason = cls.reason || '自动停用';
+            out.disabled = true;
+          }
+        }
+      } catch (e) {
+        const cls = freepi.classify(e);
+        out.ok = false;
+        out.chat = { ok: false, ms: now() - c0, code: cls.code, message: String(e.message || e).slice(0, 300) };
+        acc.lastError = { code: cls.code, message: (cls.reason || e.message || '').slice(0, 300), at: now() };
+        if (cls.disable) {
+          acc.enabled = false;
+          acc.disabledReason = cls.reason || '自动停用';
+          out.disabled = true;
+        }
+      }
+    }
+
+    out.ms = now() - t0;
+    store.save();
+    sendJson(res, 200, out);
   }));
 
   r.post('/api/accounts/:id/reset-session', need(async (req, res, params) => {

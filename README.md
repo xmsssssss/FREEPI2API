@@ -321,7 +321,7 @@ HTTP 200  content-length: 411
 | POST | `/api/accounts/connect/start` \| `/api/accounts/connect/poll` | 浏览器连接登录（已登录 freepi.ai 一键授权） |
 | POST | `/api/accounts/device/start` \| `/api/accounts/device/poll` | device flow 登录 |
 | POST | `/api/accounts/import` · GET `/api/accounts/export?secrets=1` | 导入导出 |
-| POST | `/api/accounts/:id/test` \| `/reset-session` \| `/api/accounts/bulk` | 运维 |
+| POST | `/api/accounts/:id/test[?chat=1&model=]` \| `/reset-session` \| `/api/accounts/bulk` | 运维（`chat=1` 会真发一次最小 chat —— `/me` 全绿的号也可能被风控拦住） |
 | GET/POST/PATCH/DELETE | `/api/keys[/:id]` | API Key |
 | GET | `/api/models` | 模型目录 + 开放状态（含策略与覆盖） |
 | PATCH | `/api/models/policy` · `/api/models/:id` · POST `/api/models/bulk` | 模型开放策略 / 单模型开关 / 批量 |
@@ -374,7 +374,7 @@ curl -s http://127.0.0.1:8899/api/ai/diagnose -H "Authorization: Bearer fpops-..
 ## 测试
 
 ```bash
-npm test              # 90 项：proxy 端到端 + 凭证识别 + AI 接口 + 号池调度 + 存储 + 会话亲和
+npm test              # 91 项：proxy 端到端 + 凭证识别 + AI 接口 + 号池调度 + 存储 + 会话亲和
 node scripts/smoke.mjs        # 对运行中的实例做 14 项冒烟
 node scripts/probe-ai.mjs     # 把 /api/ai/* 全打一遍（--selftest / --chat）
 node scripts/loadtest.mjs     # 并发压测（默认 20 并发，用 0 消耗的 particle）
@@ -392,6 +392,7 @@ node scripts/check-ui.mjs     # 前端 data-act / id 一致性
 - **每号严格 1 并发**：4 个并发请求，假上游记录每 token 的 in-flight 峰值，断言恒为 1
 - 401 账号自动停用 + 换号兜住
 - **403 `account_review`**：肇事号被停用（`disabledReason` 写明被审查）、换号后请求成功、失败记录里 `accountId` 不再丢
+- `POST /api/accounts/:id/test?chat=1`：`/me` 正常但 chat 403 的审查号能被探出来并当场停用
 - 号池空 → 503 且 < 2s（不干等 25s）
 - 未知模型 400（不静默回落）/ Key 模型白名单 403
 - 模型策略：默认只放免费档、覆盖压过策略、付费模型在代理层就挡掉、`model_requires_credits` 不跨号重试也不冷却账号
