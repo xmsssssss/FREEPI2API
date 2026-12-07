@@ -281,7 +281,7 @@ function viewAccounts() {
       <td><input type="checkbox" name="acc" value="${a.id}" /></td>
       <td>
         <div><b>${esc(a.label)}</b></div>
-        <div class="hint">${esc(a.masked)} · ${esc(a.source || '')}${a.note ? ' · ' + esc(a.note) : ''}</div>
+        <div class="hint">${esc(a.masked)} · ${esc(a.source || '')}${a.note ? ' · ' + esc(a.note) : ''}${a.proxyPort ? ` · 出口 :${a.proxyPort}${a.proxyNode ? ' ' + esc(String(a.proxyNode).slice(0, 18)) : ''}` : ''}</div>
       </td>
       <td>${stateChip(pool.state)}</td>
       <td class="num">${credits != null ? fmtNum(credits) : '—'}</td>
@@ -559,11 +559,22 @@ function renderLogs() {
 }
 
 // ── 设置 ──────────────────────────────────────────────────
+function mihomoLine(mh) {
+  const s = mh.lastSyncSummary;
+  if (mh.lastError?.message) return `上次失败（${new Date(mh.lastError.at).toLocaleString('zh-CN')}）：${mh.lastError.message}`;
+  if (!s) return '还没同步过。同步会改写 mihomo 的运行配置（不落盘，重启 mihomo 后要重来）。';
+  const at = mh.lastSyncAt ? new Date(mh.lastSyncAt).toLocaleString('zh-CN') : '—';
+  const parts = [`上次同步 ${at}`, `订阅节点 ${s.nodes}`, `可用 ${s.alive}`, `分出去 ${s.picked?.length || 0} 个`];
+  if (s.short) parts.push(`缺 ${s.short} 个号没有端口（仍直连）`);
+  return parts.join(' · ');
+}
+
 function viewSettings() {
   const s = state.settings;
   if (!s) return `<div class="empty">加载中…</div>`;
   const cd = s.cooldown || {};
   const st = s.stealth || {};
+  const mh = s.mihomo || {};
   const cdFields = [
     ['concurrent', '单并发 (429 concurrent)'],
     ['concurrent_session', '会话坑占满'],
@@ -640,6 +651,29 @@ function viewSettings() {
       <label class="field">冷却抖动<span class="hint">每次冷却上下浮动的比例（0~1）。固定 1.5s/2s/8s 是最容易认的机器人指纹</span><input type="number" step="0.05" min="0" max="1" id="s-stealthCooldownJitter" value="${st.cooldownJitter ?? 0.3}" /></label>
       <label class="field">曝光 TTL 抖动<span class="hint">广告曝光间隔的浮动比例（0~1）</span><input type="number" step="0.05" min="0" max="1" id="s-stealthAdsTtlJitter" value="${st.adsTtlJitter ?? 0.25}" /></label>
       <label class="field">同号最短间隔 (ms)<span class="hint">0 = 不限。号少时会明显降吞吐，号多时才有意义</span><input type="number" id="s-stealthRequestGapMs" min="0" value="${st.requestGapMs ?? 0}" /></label>
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="card-head"><h2>出口（mihomo）</h2><span class="sub">把订阅展开成「每号一个出口 IP」</span></div>
+    <div class="card-body field-grid">
+      <label class="field">mihomo API<span class="hint">external-controller 地址</span><input type="text" id="m-apiUrl" value="${esc(mh.apiUrl || '')}" placeholder="http://127.0.0.1:9090" /></label>
+      <label class="field">secret<span class="hint">配置里的 secret，没设就留空</span><input type="text" id="m-secret" value="${esc(mh.secret || '')}" /></label>
+      <label class="field" style="grid-column:1/-1">订阅地址<span class="hint">必须是 clash YAML 订阅（机场一般加 <code>&flag=clash</code>）</span><input type="text" id="m-subscriptionUrl" value="${esc(mh.subscriptionUrl || '')}" placeholder="https://.../sub?token=...&flag=clash" /></label>
+      <label class="field">起始端口<span class="hint">第 i 个节点 = 起始端口 + i</span><input type="number" id="m-basePort" min="1024" max="65000" value="${mh.basePort || 20001}" /></label>
+      <label class="field">出口主机<span class="hint">本进程连 mihomo 端口用的地址；docker 部署时填 <code>host.docker.internal</code></span><input type="text" id="m-proxyHost" value="${esc(mh.proxyHost || '127.0.0.1')}" /></label>
+      <label class="field">Top N<span class="hint">0 = 跟启用账号数一致</span><input type="number" id="m-topN" min="0" value="${mh.topN || 0}" /></label>
+      <label class="field">测速 URL<input type="text" id="m-delayTestUrl" value="${esc(mh.delayTestUrl || 'http://www.gstatic.com/generate_204')}" /></label>
+      <label class="field">混合端口<span class="hint">不影响分流，保留给人用</span><input type="number" id="m-mixedPort" min="1024" value="${mh.mixedPort || 7890}" /></label>
+    </div>
+    <div class="card-body" style="border-top:1px solid var(--line-soft)">
+      <div class="row">
+        <button type="button" class="btn" data-act="mihomo-sync">同步节点并分配</button>
+        <button type="button" class="btn ghost" data-act="mihomo-assign">只重新分配</button>
+        <button type="button" class="btn ghost" data-act="mihomo-probe">测端口</button>
+        <button type="button" class="btn danger" data-act="mihomo-clear">清空分配</button>
+      </div>
+      <div class="hint" style="margin-top:8px">${mihomoLine(mh)}</div>
     </div>
   </div>
 
@@ -955,6 +989,22 @@ async function copyText(text) {
   }
 }
 
+// mihomo 表单 → API 要的字段。sync 之前也要用它，所以单独抽出来
+function readMihomoForm() {
+  const val = (id) => $('#' + id)?.value ?? '';
+  const int = (id) => Number($('#' + id)?.value || 0);
+  return {
+    apiUrl: val('m-apiUrl').trim(),
+    secret: val('m-secret').trim(),
+    subscriptionUrl: val('m-subscriptionUrl').trim(),
+    basePort: int('m-basePort'),
+    proxyHost: val('m-proxyHost').trim() || '127.0.0.1',
+    topN: int('m-topN'),
+    mixedPort: int('m-mixedPort'),
+    delayTestUrl: val('m-delayTestUrl').trim(),
+  };
+}
+
 async function submitSettings() {
   const num = (id) => Number($('#' + id)?.value || 0);
   const body = {
@@ -982,6 +1032,7 @@ async function submitSettings() {
       adsTtlJitter: Number($('#s-stealthAdsTtlJitter').value || 0),
       requestGapMs: num('s-stealthRequestGapMs'),
     },
+    mihomo: readMihomoForm(),
     cooldown: {},
   };
   for (const el of $$('[id^="cd-"]')) body.cooldown[el.id.slice(3)] = Number(el.value || 0);
@@ -1097,6 +1148,66 @@ document.addEventListener('click', async (e) => {
         if (state.device?.timer) clearTimeout(state.device.timer);
         await pollDevice();
         break;
+      case 'mihomo-sync': {
+        el.disabled = true;
+        toast('正在拉订阅并测速，节点多的时候要等十几秒…');
+        try {
+          const r = await api('/api/mihomo/sync', { method: 'POST', body: { mihomo: readMihomoForm() } });
+          const bits = [`${r.picked.length} 个节点分到端口（共 ${r.nodes} 个，可用 ${r.alive}）`];
+          if (r.warning) bits.push(r.warning);
+          if (r.deadPorts) bits.push(`${r.deadPorts} 个端口探不通`);
+          toast((r.deadPorts ? '△ ' : '✓ ') + bits.join(' · '), r.deadPorts ? 'bad' : 'ok');
+          await loadSettings();
+          await render();
+        } catch (err) {
+          toast('同步失败：' + err.message, 'bad');
+        } finally {
+          el.disabled = false;
+        }
+        break;
+      }
+      case 'mihomo-assign': {
+        el.disabled = true;
+        try {
+          const r = await api('/api/mihomo/assign', { method: 'POST', body: {} });
+          toast(`✓ 重新分配了 ${r.assigned.length} 个号`, 'ok');
+          await render();
+        } catch (err) {
+          toast(err.message, 'bad');
+        } finally {
+          el.disabled = false;
+        }
+        break;
+      }
+      case 'mihomo-probe': {
+        el.disabled = true;
+        try {
+          const r = await api('/api/mihomo/probe', { method: 'POST', body: {} });
+          const dead = r.probed.filter((x) => !x.ok);
+          toast(
+            dead.length
+              ? `✗ ${dead.length}/${r.probed.length} 个端口打不通：${dead.slice(0, 3).map((x) => ':' + x.port).join(' ')}`
+              : `✓ ${r.probed.length} 个端口全部可用`,
+            dead.length ? 'bad' : 'ok',
+          );
+        } catch (err) {
+          toast(err.message, 'bad');
+        } finally {
+          el.disabled = false;
+        }
+        break;
+      }
+      case 'mihomo-clear': {
+        if (!confirm('清空所有账号的出口端口分配？它们会回到直连。')) break;
+        try {
+          const r = await api('/api/mihomo/assign', { method: 'DELETE' });
+          toast(`已清空 ${r.cleared} 个分配`, 'ok');
+          await render();
+        } catch (err) {
+          toast(err.message, 'bad');
+        }
+        break;
+      }
       case 'test-acc': {
         el.disabled = true;
         const r = await api(`/api/accounts/${id}/test`, { method: 'POST' });

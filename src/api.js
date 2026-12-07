@@ -19,6 +19,7 @@ import {
 import { classifyCredential, splitCandidates } from './token.js';
 import { annotate, MODEL_POLICIES, normalizePolicy } from './models.js';
 import { DEFAULTS as STEALTH_DEFAULTS } from './stealth.js';
+import { MIHOMO_DEFAULTS } from './mihomo.js';
 
 const COOKIE = 'fp2a_session';
 
@@ -45,6 +46,8 @@ function sanitizeAccount(a) {
     disabledReason: a.disabledReason || '',
     dayKey: a.dayKey || null,
     dayCount: a.dayCount || 0,
+    proxyPort: Number(a.proxyPort) || 0,
+    proxyNode: a.proxyNode || null,
     me: a.me || null,
     lastMeAt: a.lastMeAt || 0,
     source: a.source || 'device',
@@ -94,6 +97,7 @@ export function buildAdminApi(ctx) {
       requestRetention: s.requestRetention,
       cooldown: s.cooldown,
       stealth: { ...STEALTH_DEFAULTS, ...(s.stealth || {}) },
+      mihomo: { ...MIHOMO_DEFAULTS, ...(s.mihomo || {}) },
       timezone: s.timezone || 'Asia/Shanghai',
       locale: s.locale || 'zh-CN',
     };
@@ -814,6 +818,31 @@ export function buildAdminApi(ctx) {
         }
         continue;
       }
+      if (k === 'mihomo' && v && typeof v === 'object') {
+        const cur = (s.mihomo = s.mihomo || {});
+        for (const [mk, mv] of Object.entries(v)) {
+          if (!(mk in MIHOMO_DEFAULTS)) continue;
+          const def = MIHOMO_DEFAULTS[mk];
+          if (typeof def === 'boolean') {
+            cur[mk] = Boolean(mv);
+            touched.push(`mihomo.${mk}`);
+            continue;
+          }
+          if (typeof def === 'number') {
+            const n = Number(mv);
+            if (Number.isFinite(n) && n >= 0) {
+              cur[mk] = Math.round(n);
+              touched.push(`mihomo.${mk}`);
+            }
+            continue;
+          }
+          if (typeof def === 'string' && typeof mv === 'string') {
+            cur[mk] = mv.trim();
+            touched.push(`mihomo.${mk}`);
+          }
+        }
+        continue;
+      }
       if (NUMERIC_SETTINGS.has(k)) {
         s[k] = Math.max(0, Number(v) || 0);
         touched.push(k);
@@ -853,6 +882,141 @@ export function buildAdminApi(ctx) {
     store.save();
     store.audit('settings.update', { touched }, clientIp(req));
     sendJson(res, 200, { ok: true, settings: settingsSafe(), touched });
+  }));
+
+  // ── mihomo：把订阅展开成「每号一个出口」─────────────────
+  // 顺序按 id 稳定排序，否则账号列表一抖动，端口分配就会整体错位，
+  // 一条对话换出口 IP 比完全不换更容易被上游盯上。
+  function assignPorts(picked) {
+    const enabled = store.accounts
+      .filter((a) => a.enabled)
+      .sort((a, b) => String(a.id).localeCompare(String(b.id)));
+    const out = [];
+    for (let i = 0; i < enabled.length; i++) {
+      const a = enabled[i];
+      const p = picked[i];
+      if (p) {
+        a.proxyPort = Number(p.port) || 0;
+        a.proxyNode = p.node || null;
+        out.push({ id: a.id, label: a.label, port: a.proxyPort, node: a.proxyNode });
+      } else {
+        a.proxyPort = 0;
+        a.proxyNode = null;
+      }
+    }
+    // 没启用的号清掉，免得重新启用时带着一个别人用过的端口
+    for (const a of store.accounts) {
+      if (!a.enabled) {
+        a.proxyPort = 0;
+        a.proxyNode = null;
+      }
+    }
+    store.save();
+    return out;
+  }
+
+  function mihomoStatus() {
+    const s = store.settings.mihomo || {};
+    const enabled = store.accounts.filter((a) => a.enabled);
+    return {
+      settings: { ...MIHOMO_DEFAULTS, ...s },
+      assigned: store.accounts
+        .filter((a) => Number(a.proxyPort) > 0)
+        .map((a) => ({
+          id: a.id,
+          label: a.label,
+          port: Number(a.proxyPort),
+          node: a.proxyNode || null,
+          enabled: a.enabled,
+        })),
+      accounts: store.accounts.length,
+      enabledAccounts: enabled.length,
+      unassigned: enabled.filter((a) => !(Number(a.proxyPort) > 0)).length,
+    };
+  }
+
+  r.get('/api/mihomo', need(async (req, res) => {
+    if (!requireAdmin(req, res)) return;
+    sendJson(res, 200, mihomoStatus());
+  }));
+
+  r.post('/api/mihomo/sync', need(async (req, res) => {
+    if (!requireAdmin(req, res)) return;
+    const body = await readJson(req).catch(() => ({}));
+    const probeAfter = body?.probe !== false;
+    if (body?.mihomo && typeof body.mihomo === 'object') {
+      const cur = (store.settings.mihomo = store.settings.mihomo || {});
+      for (const [mk, mv] of Object.entries(body.mihomo)) {
+        if (!(mk in MIHOMO_DEFAULTS)) continue;
+        const def = MIHOMO_DEFAULTS[mk];
+        if (typeof def === 'boolean') cur[mk] = Boolean(mv);
+        else if (typeof def === 'number' && Number.isFinite(Number(mv))) cur[mk] = Math.round(Number(mv));
+        else if (typeof def === 'string' && typeof mv === 'string') cur[mk] = mv.trim();
+      }
+      store.save();
+    }
+
+    const enabled = store.accounts.filter((a) => a.enabled);
+    const t0 = now();
+    try {
+      const r2 = await ctx.mihomo.sync({ accountCount: enabled.length });
+      const assigned = assignPorts(r2.picked);
+      const ports = r2.picked.map((p) => ({ port: p.port, node: p.node }));
+      const probed = probeAfter ? await ctx.mihomo.probePorts(ports) : [];
+      const bad = probed.filter((x) => x.ok === false);
+      store.audit('mihomo.sync', { nodes: r2.nodes, alive: r2.alive, picked: r2.picked.length }, clientIp(req));
+      sendJson(res, 200, {
+        ok: true,
+        ms: now() - t0,
+        nodes: r2.nodes,
+        alive: r2.alive,
+        picked: r2.picked,
+        short: r2.short,
+        assigned: assigned.length,
+        probed,
+        deadPorts: bad.length,
+        warning: r2.short > 0 ? `订阅可用节点不够：${r2.short} 个号没有分到端口，仍然直连` : null,
+      });
+    } catch (e) {
+      store.settings.mihomo = {
+        ...(store.settings.mihomo || {}),
+        lastError: { at: now(), code: e.code || 'mihomo_error', message: String(e.message || e).slice(0, 300) },
+      };
+      store.save();
+      sendError(res, 502, e.message || '同步失败', e.code || 'mihomo_error');
+    }
+  }));
+
+  r.post('/api/mihomo/assign', need(async (req, res) => {
+    if (!requireAdmin(req, res)) return;
+    const sum = store.settings.mihomo?.lastSyncSummary;
+    if (!sum?.picked?.length) return sendError(res, 400, '还没同步过节点，先点「同步节点」', 'mihomo_not_synced');
+    const assigned = assignPorts(sum.picked);
+    store.audit('mihomo.assign', { assigned: assigned.length }, clientIp(req));
+    sendJson(res, 200, { ok: true, assigned });
+  }));
+
+  r.post('/api/mihomo/probe', need(async (req, res) => {
+    if (!requireAdmin(req, res)) return;
+    const ports = store.accounts
+      .filter((a) => Number(a.proxyPort) > 0)
+      .map((a) => ({ port: Number(a.proxyPort), node: a.proxyNode || null, label: a.label }));
+    if (!ports.length) return sendJson(res, 200, { ok: true, probed: [], note: '还没有分配端口' });
+    const probed = await ctx.mihomo.probePorts(ports);
+    sendJson(res, 200, { ok: true, probed, deadPorts: probed.filter((x) => !x.ok).length });
+  }));
+
+  r.delete('/api/mihomo/assign', need(async (req, res) => {
+    if (!requireAdmin(req, res)) return;
+    let n = 0;
+    for (const a of store.accounts) {
+      if (Number(a.proxyPort) > 0) n++;
+      a.proxyPort = 0;
+      a.proxyNode = null;
+    }
+    store.save();
+    store.audit('mihomo.unassign', { cleared: n }, clientIp(req));
+    sendJson(res, 200, { ok: true, cleared: n });
   }));
 
   // ── 调试：管理员直接打一发 ───────────────────────────────

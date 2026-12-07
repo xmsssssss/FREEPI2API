@@ -147,6 +147,8 @@ freepi2api/
 │  ├─ token.js    凭证识别：JWT/cookie 分类、过期与 lifespan 判定、粘贴文本拆分
 │  ├─ convo.js    会话亲和：对话指纹、占位识别、TTL/LRU 表、落盘恢复
 │  ├─ stealth.js  拟人化：账号人格、冷却/曝光抖动、单号日上限
+│  ├─ netproxy.js 最小代理客户端：CONNECT 隧道 + TLS，零依赖复刻 fetch 形状
+│  ├─ mihomo.js   mihomo 联动：订阅→测速→listeners，给每个账号一个出口端口
 │  ├─ store.js    JSON 持久化（原子写、防抖刷盘）、统计聚合、审计
 │  └─ util.js     路由、cookie、scrypt、日志、SSE 辅助
 ├─ public/        管理后台（index.html / app.js / styles.css）
@@ -162,7 +164,7 @@ freepi2api/
 │  ├─ probe-conv-hop.mjs 一条多轮对话穿过号池，看第几轮会撞「属于另一个账号」
 │  ├─ probe-affinity-spread.mjs 多条不同对话并发进池，验证摊开与亲和命中
 │  └─ check-ui.mjs 前端 action/id 一致性自检
-├─ test/          node:test：假上游+并发断言（proxy）、凭证识别（token）、AI 接口（ai）、号池调度（concurrency）、存储（store）、会话亲和（convo）、拟人化（stealth）
+├─ test/          node:test：假上游+并发断言（proxy）、凭证识别（token）、AI 接口（ai）、号池调度（concurrency）、存储（store）、会话亲和（convo）、拟人化（stealth）、mihomo 出口与代理隧道（mihomo）
 ├─ Dockerfile / docker-compose.yml 单副本部署（号池是内存态，不能多副本）
 ├─ data/store.json 运行时数据（600 权限，已在 .gitignore）
 ├─ data/requests.jsonl 请求明细（append-only，可随时删，不影响统计）
@@ -246,6 +248,76 @@ curl -X POST  $BASE/api/models/bulk -d '{"action":"reset","ids":["..."]}' # 批�
 **必须说清楚边界**：这些只降低"被看出来"的概率，**不改变你违反上游规则这件事**。最大的漏洞是出口 IP——95 个号走一个 IP，上面这些做得再像，上游按 IP 聚类一次就全露了。真要压住，只有两条路：每号独立出口（代理池按号绑定），或者别把单个人不可能达到的量堆上去。代码优化不了这一点。
 
 代码层面还有个反直觉的原则：**分散必须自洽**。美国 IP 配 `ja-JP`、`win32` 配 `arm64`，比整齐划一更容易被揪出来。所以 `locale` / `timezone` 一律跟随全局设置，只分散跟出口 IP 无关的维度。
+
+---
+
+## 出口分离（mihomo）
+
+拟人化之后剩下的那个洞就是 IP。这个功能把它补上：用 [mihomo](https://github.com/MetaCubeX/mihomo) 把一个机场订阅展开成 N 个本地端口，**每个端口固定走一个节点，每个账号绑一个端口**。
+
+### 前置
+
+- mihomo（Clash.Meta）**1.19+**，`external-controller` 能被本进程访问（同机 `127.0.0.1:9090`，或者同一 docker network 里填 `mihomo:9090`）
+- 订阅必须是 **clash YAML**（机场地址一般加 `&flag=clash`）。base64 分享链接不支持——那种格式得自己转协议，交给 mihomo 更省事
+- 你的 mihomo 至少要能出去（TUN/路由不是必需的，这个功能只用它当出口）
+
+### 用法
+
+后台「设置 → 出口（mihomo）」填四项：API 地址、secret、订阅地址、起始端口，然后点**同步节点并分配**。
+
+点完之后发生这些事：
+
+```
+1. 推一份最小配置 → mihomo 开始拉订阅
+2. 等 /proxies 里出现节点（最多 45s）
+3. 逐个 /proxies/:name/delay 测速，按延迟升序
+4. 取前 N 个（N = 启用账号数，或用 Top N 覆盖）
+5. 再推一份带 listeners 的配置 → 每个端口绑一个节点
+6. 逐个探端口，确认真的能出去
+7. 账号按 id 稳定排序，第 i 个号拿第 i 个端口
+```
+
+生成的配置长这样（每个节点套一个单成员 select 组，这样节点名里有什么怪字符都不用管）：
+
+```yaml
+proxy-providers:
+  freepi-sub:
+    type: http
+    url: "https://.../sub?token=...&flag=clash"
+    interval: 3600
+    path: ./providers/freepi-sub.yaml
+proxy-groups:
+  - { name: fp-g-1, type: select, proxies: ["日本 02"] }
+  - { name: fp-g-2, type: select, proxies: ["美国 03"] }
+listeners:
+  - { name: fp-l-1, type: mixed, listen: 127.0.0.1, port: 20001, proxy: fp-g-1 }
+  - { name: fp-l-2, type: mixed, listen: 127.0.0.1, port: 20002, proxy: fp-g-2 }
+rules:
+  - MATCH,DIRECT
+```
+
+之后 `freepi.authed()` 里，账号有 `proxyPort` 就走那条 CONNECT 隧道（`src/netproxy.js`，零依赖自己实现的），没有就直连。**同号的广告曝光回连也走同一个出口**——chat 和曝光来自两个 IP 反而更可疑。
+
+### 几个必须知道的点
+
+| 事项 | 说明 |
+|---|---|
+| **会覆盖 mihomo 的运行配置** | 走 `PUT /configs` 的 `payload`，只改内存不落盘。mihomo 重启后回到你自己的配置，重新点一次同步即可 |
+| **节点不够会短** | 订阅只有 5 个可用节点、你有 95 个号 → 前 5 个号分到端口，其余 94 个**仍然直连**。接口会回 `warning` 和 `short` 数字，不会硬塞重复节点 |
+| **端口占用** | 起始端口 20001 往后顺延，号多就要一段连续端口。别和 mihomo 自己的 `mixed-port` 撞 |
+| **出口主机** | `listeners` 绑在 mihomo 那台机器上（`listen: 0.0.0.0`），本进程要连的地址由 `proxyHost` 决定。mihomo 在宿主机、freepi2api 在容器里时填 `host.docker.internal`；同一个 compose network 里填 `mihomo` |
+| **账号顺序稳定** | 按 `accountId` 字典序分配。账号列表抖动不会让某个号悄悄换出口——一条对话换 IP 比不换更容易被盯 |
+| **mihomo 挂了会怎样** | 已有的隧道是 keep-alive 的，短时间内还能用；新连接会失败，表现为上游请求报 `proxy_connect_failed`。`/api/mihomo/probe` 能立刻查出来 |
+
+### 接口
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| GET | `/api/mihomo` | 当前配置 + 已分配的端口 |
+| POST | `/api/mihomo/sync` | 拉订阅 → 测速 → 推配置 → 分配端口（可带 `{"mihomo":{...}}` 顺带改配置，`{"probe":false}` 跳过端口探测） |
+| POST | `/api/mihomo/assign` | 用上次同步的节点重新分配（加了号之后用） |
+| POST | `/api/mihomo/probe` | 逐个探已分配的端口 |
+| DELETE | `/api/mihomo/assign` | 清空所有分配，回到直连 |
 
 ---
 
@@ -401,7 +473,7 @@ curl -s http://127.0.0.1:8899/api/ai/diagnose -H "Authorization: Bearer fpops-..
 ## 测试
 
 ```bash
-npm test              # 108 项：proxy 端到端 + 凭证识别 + AI 接口 + 号池调度 + 存储 + 会话亲和 + 拟人化
+npm test              # 124 项：proxy 端到端 + 凭证识别 + AI 接口 + 号池调度 + 存储 + 会话亲和 + 拟人化
 node scripts/smoke.mjs        # 对运行中的实例做 14 项冒烟
 node scripts/probe-ai.mjs     # 把 /api/ai/* 全打一遍（--selftest / --chat）
 node scripts/loadtest.mjs     # 并发压测（默认 20 并发，用 0 消耗的 particle）
@@ -429,6 +501,11 @@ node scripts/check-ui.mjs     # 前端 data-act / id 一致性
 
 `test/stealth.test.mjs` 单独覆盖拟人化：人格确定性/分摊（容器里不该全报 linux）、抖动落在区间且可注入
 随机源、单号日上限按本地日切窗口、冷却抖动开关、同号最短间隔。
+
+`test/mihomo.test.mjs` 用假 mihomo API + 假 CONNECT 代理 + 假目标站点跑通整条链：配置生成（provider 段、
+单成员 select 组、listener 引用组名、特殊字符转义）、`/version` 的 meta 校验、secret 错误映射、
+连不上时的 `mihomo_unreachable`、sync 的「测速→取最快 N→两次 reload」、节点不够时 `short`、
+测速全挂、代理隧道的 GET/POST/响应头/`proxyFetch` 回退。
 
 `test/ai.test.mjs` 单独覆盖诊断接口：未认证一律 401、aiToken 独立鉴权、chat key 只读（`selftest` 403）、
 预检失败进统计且带 `phase`、按 `x-request-id` 反查、`diagnose` 的 findings/checks、
@@ -592,8 +669,8 @@ LOG_FILE=logs/server.log node src/server.js
 - 假 200 的识别是启发式（`prompt_tokens=0` + 空内容），上游改花样可能需要跟着调。
 - 流式请求一旦回了 200 头就没法换号重试（只能中断），非流式才能安全重试。
 - **`store.json` 的落盘是异步的**：快照里不含请求明细，实测 27KB 时 stringify 0.24ms + 后台异步写 2.5ms，事件循环上只花那 0.24ms。关机走同步 `store.close()`，保证退出前一定在盘上。
-- **拟人化管不了出口 IP**：号池共享一个 IP 时，人格和抖动做得再像，上游按 IP 聚类一次就能把整个池子串起来。每号独立出口只能靠外部代理池（本仓库没有内置）。
-- 路线图：账号分组 / 按时段限流 / Prometheus 指标 / 多用户分权 / 按号绑定出口代理。
+- **拟人化管不了出口 IP**：号池共享一个 IP 时，人格和抖动做得再像，上游按 IP 聚类一次就能把整个池子串起来。每号独立出口走 mihomo（见上节），需要你自己有 mihomo 和一份 clash 订阅。
+- 路线图：账号分组 / 按时段限流 / Prometheus 指标 / 多用户分权。
 
 ---
 

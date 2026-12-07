@@ -41,6 +41,25 @@ const DEFAULT_SETTINGS = {
     requestGapMs: 0, // 同号最短间隔，0 = 不限（号少时开了会明显降吞吐）
   },
   sessionTtlHours: 72 * 7,
+  // mihomo（Clash.Meta）联动：把订阅展开成「每号一个出口」。
+  // 详见 src/mihomo.js。apiUrl 指向 external-controller。
+  mihomo: {
+    enabled: false,
+    apiUrl: 'http://127.0.0.1:9090',
+    secret: '',
+    subscriptionUrl: '',
+    basePort: 20001,
+    mixedPort: 7890,
+    // listeners 在 mihomo 那台机器上；本进程连它用的地址（docker 里常常要填 host.docker.internal）
+    proxyHost: '127.0.0.1',
+    delayTestUrl: 'http://www.gstatic.com/generate_204',
+    delayTimeoutMs: 3000,
+    topN: 0, // 0 = 跟启用账号数走
+    providerName: 'freepi-sub',
+    lastSyncAt: 0,
+    lastSyncSummary: null,
+    lastError: null,
+  },
   statsDays: 90,
   requestRetention: 500,
   logRetention: 600,

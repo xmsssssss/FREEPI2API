@@ -3,16 +3,16 @@
     "version":  "0.1.0",
     "private":  true,
     "type":  "module",
-    "description":  "鎶?freepi.ai 鐨勫厤璐归搴﹀寘鎴愭爣鍑?OpenAI API锛屽甫澶氳处鍙峰彿姹犮€佸喎鍗磋疆璇€佺鐞嗗悗鍙颁笌鐢ㄩ噺缁熻",
+    "description":  "閹?freepi.ai 閻ㄥ嫬鍘ょ拹褰掝杺鎼达箑瀵橀幋鎰垼閸?OpenAI API閿涘苯鐢径姘冲閸欏嘲褰垮Ч鐘偓浣稿枎閸楃鐤嗙拠顫偓浣侯吀閻炲棗鎮楅崣棰佺瑢閻劑鍣虹紒鐔活吀",
     "engines":  {
                     "node":  "\u003e=20.11"
                 },
     "scripts":  {
                     "start":  "node src/server.js",
                     "dev":  "node --watch src/server.js",
-                    "check":  "node --check src/server.js \u0026\u0026 node --check src/api.js \u0026\u0026 node --check src/ai.js \u0026\u0026 node --check src/metrics.js \u0026\u0026 node --check src/openai.js \u0026\u0026 node --check src/pool.js \u0026\u0026 node --check src/freepi.js \u0026\u0026 node --check src/store.js \u0026\u0026 node --check src/convo.js \u0026\u0026 node --check src/stealth.js \u0026\u0026 node --check src/util.js \u0026\u0026 node --check src/token.js \u0026\u0026 node --check src/models.js \u0026\u0026 node --check public/app.js",
+                    "check":  "node --check src/server.js \u0026\u0026 node --check src/api.js \u0026\u0026 node --check src/ai.js \u0026\u0026 node --check src/metrics.js \u0026\u0026 node --check src/openai.js \u0026\u0026 node --check src/pool.js \u0026\u0026 node --check src/freepi.js \u0026\u0026 node --check src/store.js \u0026\u0026 node --check src/convo.js \u0026\u0026 node --check src/stealth.js \u0026\u0026 node --check src/netproxy.js \u0026\u0026 node --check src/mihomo.js \u0026\u0026 node --check src/util.js \u0026\u0026 node --check src/token.js \u0026\u0026 node --check src/models.js \u0026\u0026 node --check public/app.js",
                     "check:ui":  "node scripts/check-ui.mjs",
-                    "test":  "node --test test/proxy.test.mjs test/token.test.mjs test/models.test.mjs test/ai.test.mjs test/concurrency.test.mjs test/store.test.mjs test/convo.test.mjs test/stealth.test.mjs",
+                    "test":  "node --test test/proxy.test.mjs test/token.test.mjs test/models.test.mjs test/ai.test.mjs test/concurrency.test.mjs test/store.test.mjs test/convo.test.mjs test/stealth.test.mjs test/mihomo.test.mjs",
                     "smoke":  "node scripts/smoke.mjs"
                 },
     "dependencies":  {

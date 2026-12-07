@@ -1,6 +1,7 @@
 // free-pi 上游客户端。协议依据：free-pi-cli@0.6.30 反解（见 MATERIALS.md 第 1 节）。
 import { maskToken, now, sleep } from './util.js';
 import { personaFor, jitter, randBetween, DEFAULTS as STEALTH_DEFAULTS } from './stealth.js';
+import { proxyFetch } from './netproxy.js';
 
 const IMP_HOST_OK = /(^|\.)trygravity\.(ai|com)$/;
 
@@ -271,7 +272,7 @@ export class Freepi {
         account.adsAt = now();
         return true;
       }
-      const impFired = await this.fireImpUrl(ad.imp_url);
+      const impFired = await this.fireImpUrl(ad.imp_url, account);
       await this.postImpression(account, ad, impFired);
       // 固定 350ms 再发 chat 也是规律：让它在一个区间里随机
       const st = this.stealthOpts();
@@ -311,12 +312,17 @@ export class Freepi {
     return res?.ok ?? false;
   }
 
-  async fireImpUrl(url) {
+  async fireImpUrl(url, account) {
     if (!url) return false;
     try {
       const u = new URL(url);
       if (u.protocol !== 'https:' || !IMP_HOST_OK.test(u.hostname)) return false;
-      fetch(url, { method: 'GET', signal: AbortSignal.timeout(3000) }).catch(() => {});
+      const port = Number(account?.proxyPort) || 0;
+      const opts = { method: 'GET', signal: AbortSignal.timeout(3000) };
+      // 曝光回连也走这个号的出口：同一个号的 chat 和曝光来自不同 IP，反而更可疑
+      const host = this.store.settings.mihomo?.proxyHost || '127.0.0.1';
+      const p = port > 0 ? proxyFetch(url, opts, { host, port }) : fetch(url, opts);
+      p.catch(() => {});
       return true;
     } catch {
       return false;
@@ -355,7 +361,14 @@ export class Freepi {
       'x-client-version': this.clientVersionHeader(),
       ...(init.headers || {}),
     };
-    return fetch(this.url(path), { ...init, headers, signal: init.signal || AbortSignal.timeout(30000) });
+    const opts = { ...init, headers, signal: init.signal || AbortSignal.timeout(30000) };
+    // 这个号绑了 mihomo 的本地端口就走那个出口，否则直连
+    const port = Number(account?.proxyPort) || 0;
+    if (port > 0) {
+      const host = this.store.settings.mihomo?.proxyHost || '127.0.0.1';
+      return proxyFetch(this.url(path), opts, { host, port });
+    }
+    return fetch(this.url(path), opts);
   }
 
   async toError(res, label) {

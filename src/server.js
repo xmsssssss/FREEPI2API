@@ -11,6 +11,7 @@ import { Metrics } from './metrics.js';
 import { buildAdminApi } from './api.js';
 import { buildAiApi } from './ai.js';
 import { buildOpenAI } from './openai.js';
+import { Mihomo } from './mihomo.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const rootDir = path.resolve(__dirname, '..');
@@ -84,6 +85,8 @@ const loginGuard = new Map();
 // keyId -> 在飞请求数（单 key 并发上限用，同时给后台展示）
 const keyInflight = new Map();
 const ctx = { store, freepi, pool, log, sessions, loginGuard, rootDir, metrics, keyInflight };
+// mihomo 联动：把订阅展开成「每号一个出口」，见 src/mihomo.js
+ctx.mihomo = new Mihomo({ store, log });
 
 const adminApi = buildAdminApi(ctx);
 const aiApi = buildAiApi(ctx);
